@@ -53,11 +53,14 @@ async fn blocking<T: Send + 'static>(job: impl FnOnce() -> Result<T> + Send + 's
 }
 
 #[tauri::command]
-async fn locations(access: tauri::State<'_, Access>) -> Reply<Locations> {
+async fn locations<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    access: tauri::State<'_, Access>,
+) -> Reply<Locations> {
     let access = access.inner().clone();
     blocking(move || {
         let drives = locations::drives();
-        let folders = locations::folders();
+        let folders = locations::folders(app.path(), &drives);
         let scans = catalog::volumes()?;
         for d in &drives {
             access.grant(&d.volume);
@@ -84,9 +87,11 @@ fn parse_id(s: &str) -> Result<i64> {
 }
 
 async fn query_index<T: Send + 'static>(
+    access: tauri::State<'_, Access>,
     volume: String,
     job: impl FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
 ) -> Reply<T> {
+    access.check(&volume).map_err(|e| e.to_string())?;
     blocking(move || {
         let db = storage::open(&volume, false).context("Open this location and scan it first.")?;
         job(&db)
@@ -95,21 +100,29 @@ async fn query_index<T: Send + 'static>(
 }
 
 #[tauri::command]
-async fn get(volume: String, id: String) -> Reply<Item> {
-    query_index(volume, move |db| catalog::get(db, parse_id(&id)?)).await
+async fn get(access: tauri::State<'_, Access>, volume: String, id: String) -> Reply<Item> {
+    query_index(access, volume, move |db| catalog::get(db, parse_id(&id)?)).await
 }
 
 #[tauri::command]
-async fn tree(volume: String, parent: String) -> Reply<Vec<Item>> {
-    query_index(volume, move |db| {
+async fn tree(
+    access: tauri::State<'_, Access>,
+    volume: String,
+    parent: String,
+) -> Reply<Vec<Item>> {
+    query_index(access, volume, move |db| {
         catalog::tree(db, parse_id(&parent)?, 5, 1500)
     })
     .await
 }
 
 #[tauri::command]
-async fn search(volume: String, query: Search) -> Reply<Vec<Item>> {
-    query_index(volume, move |db| {
+async fn search(
+    access: tauri::State<'_, Access>,
+    volume: String,
+    query: Search,
+) -> Reply<Vec<Item>> {
+    query_index(access, volume, move |db| {
         ensure!(
             query.query.len() <= 4096 && query.limit <= 500 && query.offset <= i32::MAX as usize,
             "Search exceeds the result limits"
@@ -123,17 +136,17 @@ async fn search(volume: String, query: Search) -> Reply<Vec<Item>> {
 }
 
 #[tauri::command]
-async fn growth(volume: String, days: i64) -> Reply<Comparison> {
-    query_index(volume, move |db| {
+async fn growth(access: tauri::State<'_, Access>, volume: String, days: i64) -> Reply<Comparison> {
+    query_index(access, volume, move |db| {
         catalog::growth(db, days.clamp(1, 35), 500)
     })
     .await
 }
 
 #[tauri::command]
-async fn reveal(volume: String, id: String) -> Reply<()> {
+async fn reveal(access: tauri::State<'_, Access>, volume: String, id: String) -> Reply<()> {
     let root = storage::normalize(&volume).map_err(|e| e.to_string())?;
-    query_index(volume, move |db| {
+    query_index(access, volume, move |db| {
         let item = catalog::get(db, parse_id(&id)?)?;
         let path = storage::normalize(&item.path)?;
         ensure!(

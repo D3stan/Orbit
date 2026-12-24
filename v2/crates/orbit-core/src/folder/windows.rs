@@ -21,7 +21,7 @@ use windows_sys::Win32::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileFullDirectoryInfo, FileIdBothDirectoryInfo,
+        FILE_SHARE_WRITE, FileFullDirectoryInfo, FileIdBothDirectoryInfo, GetDriveTypeW,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
         OPEN_EXISTING,
     },
@@ -184,6 +184,15 @@ pub(super) fn scan(
 ) -> Result<i64> {
     check(cancel)?;
     let (mut path, name) = root_path(path)?;
+    // A mapped network drive also has a drive letter. Check the volume type
+    // before opening any directories, even for a scan requested from the CLI.
+    let drive = [path[4], 58, BACKSLASH, 0];
+    // SAFETY: root_path returned an absolute verbatim disk path, and drive is
+    // a NUL-terminated UTF-16 drive root kept live for this synchronous call.
+    ensure!(
+        matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 2 | 3 | 6),
+        "Choose a local drive or folder"
+    );
     let mut dir = Directory::open(&path)?;
     let ntfs = dir.ntfs();
     let serial = dir.info.dwVolumeSerialNumber;

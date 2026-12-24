@@ -108,33 +108,35 @@ pub fn drives() -> Vec<Drive> {
     list
 }
 
-pub fn folders() -> Vec<Location> {
-    let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) else {
-        return vec![];
-    };
-    let mut choices = vec![("Home", home.clone())];
-    for name in [
-        "Desktop",
-        "Documents",
-        "Downloads",
-        "Pictures",
-        "Videos",
-        "Music",
-    ] {
-        choices.push((name, home.join(name)));
-    }
-    if let Some(apps) = env::var_os("ProgramFiles") {
-        choices.push(("Applications", apps.into()));
-    }
+pub fn folders<R: tauri::Runtime>(
+    paths: &tauri::path::PathResolver<R>,
+    drives: &[Drive],
+) -> Vec<Location> {
+    // Windows known folders may have been redirected or moved by the user.
+    let choices = [
+        ("Home", paths.home_dir().ok()),
+        ("Desktop", paths.desktop_dir().ok()),
+        ("Documents", paths.document_dir().ok()),
+        ("Downloads", paths.download_dir().ok()),
+        ("Pictures", paths.picture_dir().ok()),
+        ("Videos", paths.video_dir().ok()),
+        ("Music", paths.audio_dir().ok()),
+        (
+            "Applications",
+            env::var_os("ProgramFiles").map(PathBuf::from),
+        ),
+    ];
     choices
         .into_iter()
         .filter_map(|(name, path)| {
-            if !path.is_dir() {
+            let path = path?;
+            let root = storage::normalize(path.to_str()?).ok()?;
+            if !drives.iter().any(|d| d.volume == root[..2]) || !path.is_dir() {
                 return None;
             }
             Some(Location {
                 name: name.into(),
-                path: storage::normalize(path.to_str()?).ok()?,
+                path: root,
             })
         })
         .collect()
