@@ -54,7 +54,7 @@ impl std::fmt::Display for JournalChurn {
             Self::TooManyChanges => {
                 "The NTFS USN journal contains too many changes to replay in one scan."
             }
-            Self::DirectoryReused => "NTFS reused a directory record during the journal interval.",
+            Self::DirectoryReused => "Orbit could not verify a reused NTFS directory record.",
         })
     }
 }
