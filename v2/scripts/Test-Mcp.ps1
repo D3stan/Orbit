@@ -1,9 +1,10 @@
 # After building v2: powershell -File .\v2\scripts\Test-Mcp.ps1 [-BinDir path]
 [CmdletBinding()]
-param([string]$BinDir = (Join-Path $PSScriptRoot '..\target\debug'))
+param([string]$BinDir)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (-not $BinDir) { $BinDir = Join-Path $PSScriptRoot '..\target\debug' }
 $cli = (Get-Item -LiteralPath (Join-Path $BinDir 'orbit-cli.exe')).FullName
 $mcp = (Get-Item -LiteralPath (Join-Path $BinDir 'orbit-mcp.exe')).FullName
 $run = [guid]::NewGuid().ToString('N')

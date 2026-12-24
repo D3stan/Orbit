@@ -16,13 +16,15 @@ to this file after all runs pass. Times are in ms and sizes are in MiB.
 param(
     [ValidateRange(100000, 4000000)] [int] $Records = 100000,
     [ValidateRange(1, 2147483647)] [int] $Iterations = 3,
-    [string] $CSharpPath = (Join-Path $PSScriptRoot '..\..\Bench\bin\Release\net9.0\Orbit.Bench.exe'),
-    [string] $RustPath = (Join-Path $PSScriptRoot '..\target\release\orbit-bench.exe'),
+    [string] $CSharpPath,
+    [string] $RustPath,
     [string] $JsonPath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (-not $CSharpPath) { $CSharpPath = Join-Path $PSScriptRoot '..\..\Bench\bin\Release\net9.0\Orbit.Bench.exe' }
+if (-not $RustPath) { $RustPath = Join-Path $PSScriptRoot '..\target\release\orbit-bench.exe' }
 
 function ConvertFrom-BenchNumber([string] $Value) {
     # C# prints localized N2/F2, Rust prints fixed .2. Both always include
