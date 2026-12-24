@@ -12,7 +12,7 @@ export type Progress = {volume:string; stage:string; count:number};
 export type MapMode = 'sunburst' | 'treemap';
 export type MapProps = {root:Item; items:Item[]; mode:MapMode; selectedId?:string; onSelect:(item:Item)=>void; onOpen:(item:Item)=>void; onUp:()=>void};
 export const api = {
-  locations: () => invoke<{drives:Drive[]; folders:Location[]; scans:Summary[]}>('locations'),
+  locations: () => invoke<{drives:Drive[]; folders:Location[]; scans:Summary[]; readerError:string|null}>('locations'),
   pick: () => invoke<string|null>('pick_folder'),
   scan: (volume:string, fast=false, force=false, watch=false) => invoke<Summary>('scan',{volume,fast,force,watch}),
   stop: () => invoke<void>('stop'),

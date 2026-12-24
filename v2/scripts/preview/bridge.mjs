@@ -1,5 +1,5 @@
 // Playwright serializes this function into the page. Keep all fixtures inside it.
-export function installBridge({ indexed, now }) {
+export function installBridge({ indexed, now, readerError = null }) {
   const volume = 'O:';
   const scanned = now / 1000 - 3600;
   const GiB = 1024 ** 3;
@@ -55,6 +55,7 @@ export function installBridge({ indexed, now }) {
   const summary = { volume, scanned, skipped: 0, journal: true,
     bytes: root.bytes, allocated: root.allocated, files: root.files };
   const locations = {
+    readerError,
     drives: [{ volume, name: 'Studio SSD', total: 512 * GiB, free: 512 * GiB - root.allocated, ntfs: true }],
     folders: ['Documents', 'Downloads', 'Media Library'].map(name => ({ name, path: `${volume}\\${name}` })),
     scans: indexed ? [summary] : [],

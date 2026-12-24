@@ -321,7 +321,7 @@ svg.lucide { flex: none; vertical-align: middle; }
 .method-list { padding: 0 13px; }
 .method-list section { padding: 13px 0; }
 .method-list h3 svg { color: #79afff; }
-.method-list section:nth-child(2) svg { color: #62cfae; }
+.method-list section:first-child svg { color: #62cfae; }
 .method-list section:nth-child(3) svg { color: #ad95ff; }
 .privacy { display: flex; gap: 9px; margin: 15px 12px 0; color: var(--muted); }
 .privacy svg { margin-top: 2px; }

@@ -7,7 +7,7 @@ export type ScanRequest = { volume: string; fast: boolean; watch: boolean };
 type ActiveScan = ScanRequest & { stopping: boolean; progress?: Progress; updated?: Summary };
 
 export function useCatalog() {
-  const [catalog, setCatalog] = useState<Catalog>({ drives: [], folders: [], scans: [] });
+  const [catalog, setCatalog] = useState<Catalog>({ drives: [], folders: [], scans: [], readerError: null });
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState('');
   const [active, setActive] = useState<ActiveScan>();

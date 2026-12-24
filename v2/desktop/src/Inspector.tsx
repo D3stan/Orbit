@@ -10,35 +10,36 @@ export type ScanOptions = {
   volume: string;
   drive?: Drive;
   summary?: Summary;
+  readerError: string | null;
   busy: boolean;
   request: (fast?: boolean, watch?: boolean) => void;
 };
 
-export function ScanButtons({ volume, drive, summary, busy, request }: ScanOptions) {
+export function ScanButtons({ volume, drive, summary, busy, request, readerError }: ScanOptions) {
   return <>
-    {drive?.ntfs && <button className="action primary" disabled={busy} onClick={() => request(true)}>
-      <Zap size={16} />Fast NTFS scan…
-    </button>}
-    <button className={`action${drive?.ntfs ? '' : ' primary'}`} disabled={busy || !volume} onClick={() => request()}>
+    <button className="action primary" disabled={busy || !volume} onClick={() => request()}>
       <ShieldCheck size={16} />{isDrive(volume) ? (summary?.journal ? 'Standard rescan…' : 'Standard scan') : 'Scan folder'}
     </button>
-    {drive?.ntfs && <button className="action" disabled={busy} onClick={() => request(true, true)}>
+    {drive?.ntfs && !readerError && <button className="action" disabled={busy} onClick={() => request(true)}>
+      <Zap size={16} />Fast NTFS scan…
+    </button>}
+    {drive?.ntfs && !readerError && <button className="action" disabled={busy} onClick={() => request(true, true)}>
       <Activity size={16} />{summary ? 'Monitor changes…' : 'Scan and monitor…'}
     </button>}
   </>;
 }
 
-export function ScanInfo({ drive, volume }: Pick<ScanOptions, 'drive' | 'volume'>) {
+export function ScanInfo({ drive, volume, readerError }: Pick<ScanOptions, 'drive' | 'volume' | 'readerError'>) {
   return <div className="method-list">
-    {drive?.ntfs && <section>
-      <h3><Zap size={15} />Fast NTFS scan</h3>
-      <p>Reads the file table and uses the change journal for updates. Requires administrator approval.</p>
-    </section>}
     <section>
       <h3><ShieldCheck size={15} />{isDrive(volume) ? 'Standard scan' : 'Folder scan'}</h3>
       <p>Uses your current permissions and skips inaccessible locations.</p>
     </section>
     {drive?.ntfs && <section>
+      <h3><Zap size={15} />{readerError ? 'Fast scan unavailable' : 'Fast NTFS scan · Preview'}</h3>
+      <p>{readerError || 'Reads the file table. Requires a readable change journal and administrator approval.'}</p>
+    </section>}
+    {drive?.ntfs && !readerError && <section>
       <h3><Activity size={15} />Monitoring</h3>
       <p>Off by default. Checks the change journal every minute until you stop monitoring or close Orbit.</p>
     </section>}

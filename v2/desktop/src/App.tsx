@@ -46,12 +46,13 @@ function ConfirmScan({ request, switching, onClose, onStart }: {
   return <Dialog title={watch ? `Scan and monitor ${volume}` : fast ? `Fast NTFS scan of ${volume}` : `Standard rescan of ${volume}`} onClose={onClose}>
     {fast && <>
       <h3 className="permission"><ShieldAlert size={18} />Administrator access required</h3>
-      <p>Orbit will request permission to read the file table on {volume} and index names, paths, dates and sizes, including those in protected folders. Your Windows account and any connected MCP clients can read the index.</p>
+      <p>This unsigned preview uses a separate reader to index names, paths, dates and sizes on {volume}, including protected folders. Approve orbit-reader.exe only if you trust the package.</p>
+      <p>The index stays on this PC. MCP access requires sharing this drive and separately allowing elevated indexes.</p>
       <p>{watch ? 'The elevated reader will check for changes every minute until you stop monitoring or close Orbit.' : 'The elevated reader will close when the scan finishes.'}</p>
     </>}
     {switching && <p className="switch-warning">Switching scan methods resets the drive’s comparison history{fast ? '.' : ' and journal checkpoint. Protected folders may be skipped.'}</p>}
     <footer><button className="action" onClick={onClose}>Cancel</button>
-      <button className="action primary" onClick={onStart}>{watch ? 'Scan and monitor' : fast ? 'Continue to Windows' : 'Start standard scan'}</button>
+      <button className="action primary" onClick={onStart}>{fast ? 'Continue to approval' : 'Start standard scan'}</button>
     </footer>
   </Dialog>;
 }
@@ -152,15 +153,15 @@ export default function App() {
     finally { setPicking(false); }
   }
   function request(fast = false, watch = false) {
-    if (busy || !volume || (fast && !drive?.ntfs)) return;
+    if (busy || !volume || (fast && (!drive?.ntfs || catalog.readerError))) return;
     const next = { volume, fast, watch };
     if (fast || summary?.journal) setModal(next);
     else { close(); void start(next); }
   }
-  const options = { volume, drive, summary, busy, request };
+  const options = { volume, drive, summary, busy, request, readerError: catalog.readerError };
   function rescan() {
     if (busy || !volume) return;
-    if (!summary || (summary.journal && !drive?.ntfs)) setModal('options');
+    if (!summary || (summary.journal && (!drive?.ntfs || catalog.readerError))) setModal('options');
     else request(summary.journal);
   }
 

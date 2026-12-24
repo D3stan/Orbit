@@ -44,10 +44,26 @@ async function exercise(context, origin, indexed) {
   if (!indexed) {
     await drive.waitFor();
     await capture(page, 'overview-large');
+    const options = page.getByRole('complementary', { name: 'Scan options' });
+    assert.equal(await options.getByRole('button').first().innerText(), 'Standard scan');
+    await options.getByRole('button', { name: /Fast NTFS scan/ }).click();
+    const confirmation = page.getByRole('dialog');
+    await confirmation.getByText(/unsigned preview/).waitFor();
+    await confirmation.getByText(/MCP access requires/).waitFor();
+    await confirmation.getByRole('button', { name: 'Cancel' }).click();
+    await confirmation.waitFor({ state: 'hidden' });
     await page.setViewportSize(compact);
     await drive.waitFor();
     await capture(page, 'overview-compact');
     await page.close();
+    const unpaired = await context.newPage();
+    try {
+      await unpaired.addInitScript(installBridge, { indexed, now, readerError: 'Reader missing' });
+      await unpaired.goto(origin);
+      await unpaired.getByText('Reader missing').waitFor();
+      assert.equal(await unpaired.getByRole('button', { name: /Fast NTFS|monitor/i }).count(), 0);
+      await unpaired.getByRole('button', { name: 'Standard scan' }).first().waitFor();
+    } finally { await unpaired.close(); }
     return;
   }
 
