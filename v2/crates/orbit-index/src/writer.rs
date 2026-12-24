@@ -83,14 +83,43 @@ pub fn replace(
     cancel: &AtomicBool,
     produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<i64>,
 ) -> Result<()> {
+    let scan = cursor.map_or(Scan::Unidentified, Scan::Journal);
+    replace_with(db, volume, cancel, |emit| Ok((produce(emit)?, scan)))
+}
+
+/// Replace a standard scan. The producer returns (skipped count, Win32 volume serial).
+pub fn replace_standard(
+    db: &mut Connection,
+    volume: &str,
+    cancel: &AtomicBool,
+    produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<(i64, u32)>,
+) -> Result<()> {
+    replace_with(db, volume, cancel, |emit| {
+        let (skipped, serial) = produce(emit)?;
+        Ok((skipped, Scan::Standard(serial)))
+    })
+}
+
+enum Scan {
+    Unidentified,
+    Journal(Cursor),
+    Standard(u32),
+}
+
+fn replace_with(
+    db: &mut Connection,
+    volume: &str,
+    cancel: &AtomicBool,
+    produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<(i64, Scan)>,
+) -> Result<()> {
     write(db, cancel, |tx| {
-        let (skipped, incomplete) = load(tx, cancel, produce)?;
+        let (skipped, scan, incomplete) = load(tx, cancel, produce)?;
         ensure!(
             incomplete.is_empty(),
             "Missing parent directory in the index"
         );
         tx.execute_batch(INDEXES)?;
-        publish(tx, volume, cursor, skipped)
+        publish(tx, volume, scan, skipped)
     })
 }
 
@@ -106,7 +135,7 @@ pub fn reconcile(
 ) -> Result<()> {
     write(db, cancel, |tx| {
         ensure!(start.next_usn >= 0, "Invalid journal position");
-        let (skipped, incomplete) = load(tx, cancel, produce)?;
+        let (skipped, (), incomplete) = load(tx, cancel, |emit| Ok((produce(emit)?, ())))?;
         // Index creation can take longer than the MFT traversal. Capture the
         // end position after it, and never chase subsequent writes in a loop.
         tx.execute_batch(INDEXES)?;
@@ -117,7 +146,7 @@ pub fn reconcile(
         // A parent missing during enumeration may arrive in this batch. Every
         // surviving edge must be valid before publishing the final checkpoint.
         tree::apply(tx, &changed, &deleted, incomplete, cancel)?;
-        publish(tx, volume, Some(end), skipped)
+        publish(tx, volume, Scan::Journal(end), skipped)
     })
 }
 
@@ -181,18 +210,18 @@ fn validate_interval(start: Cursor, end: Cursor) -> Result<()> {
     Ok(())
 }
 
-fn load(
+fn load<T>(
     db: &Connection,
     cancel: &AtomicBool,
-    produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<i64>,
-) -> Result<(i64, Vec<i64>)> {
+    produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<(i64, T)>,
+) -> Result<(i64, T, Vec<i64>)> {
     db.execute_batch(REPLACE_NODES)?;
     let mut tree = tree::Tree::default();
     let mut insert = db.prepare(&format!("INSERT {NODE_VALUES}"))?;
     // A producer must propagate errors. Poison the stream even if it swallows
     // one, since SQLite can automatically roll back on a write failure.
     let mut failed = false;
-    let skipped = produce(&mut |entry| {
+    let (skipped, metadata) = produce(&mut |entry| {
         ensure!(!failed, "Index stream already failed");
         failed = true;
         check(cancel)?;
@@ -205,7 +234,7 @@ fn load(
     ensure!(skipped >= 0, "Invalid skipped count");
     check(cancel)?;
     let incomplete = tree.roll_up(db, cancel)?;
-    Ok((skipped, incomplete))
+    Ok((skipped, metadata, incomplete))
 }
 
 fn put(insert: &mut Statement<'_>, entry: &Entry) -> Result<()> {
@@ -235,13 +264,17 @@ fn put(insert: &mut Statement<'_>, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
-fn publish(db: &Connection, volume: &str, cursor: Option<Cursor>, skipped: i64) -> Result<()> {
-    ensure!(
-        cursor.is_none_or(|c| c.next_usn >= 0),
-        "Invalid journal position"
-    );
+fn publish(db: &Connection, volume: &str, scan: Scan, skipped: i64) -> Result<()> {
+    let (cursor, serial) = match scan {
+        Scan::Unidentified => (None, None),
+        Scan::Journal(c) => {
+            ensure!(c.next_usn >= 0, "Invalid journal position");
+            (Some(c), Some(c.serial.to_string()))
+        }
+        // Win32 and NTFS serials can have the same decimal representation.
+        Scan::Standard(serial) => (None, Some(format!("standard:{serial}"))),
+    };
     let scanned = now()?;
-    let serial = cursor.map(|c| c.serial.to_string());
     // A reassigned drive letter or a scan-mode change starts new history.
     let incompatible: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta WHERE root<>?1 OR serial IS NOT ?2)",
