@@ -7,6 +7,7 @@ import { chromium } from 'playwright-core';
 import { installBridge } from './bridge.mjs';
 import { checkInteractions } from './interactions.mjs';
 import { serve } from './server.mjs';
+import { checkSettings } from './settings.mjs';
 
 const dist = resolve(import.meta.dirname, '../../desktop/dist');
 const output = resolve(process.argv[2] ?? join(import.meta.dirname, 'screenshots'));
@@ -141,6 +142,7 @@ async function run() {
     });
     await exercise(context, server.origin, false);
     await exercise(context, server.origin, true);
+    await checkSettings(context, server.origin, now, compact);
   } finally {
     try {
       await context?.close();
