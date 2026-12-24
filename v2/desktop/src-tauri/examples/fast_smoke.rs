@@ -80,13 +80,19 @@ fn scan(dir: &Path) -> Result<()> {
     );
     let db = storage::open(volume, false)?;
     ensure!(
-        summary.journal && orbit_index::writer::checkpoint(&db)?.is_some(),
-        "Missing reconciled checkpoint"
-    );
-    ensure!(
         orbit_index::catalog::summary(&db)? == summary,
         "Saved totals do not match"
     );
+    ensure!(summary.journal, "Fast scan lost its elevated marker");
+    let checkpoint = orbit_index::writer::checkpoint(&db)?;
+    if summary.estimated {
+        ensure!(checkpoint.is_none(), "Estimate has a checkpoint");
+        let history: i64 = db.query_row("SELECT count(*) FROM history", [], |row| row.get(0))?;
+        ensure!(history == 0, "Estimate entered the comparison history");
+        println!("Reopened a local estimate only. No journal checkpoint or history was saved.");
+        return Ok(());
+    }
+    ensure!(checkpoint.is_some(), "Missing reconciled checkpoint");
     println!("Reopened the completed index and verified the journal checkpoint.");
     Ok(())
 }
