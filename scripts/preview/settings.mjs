@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { installBridge } from './bridge.mjs';
 
-const executable = 'C:\\Orbit v2\\orbit-mcp.exe';
+const executable = 'C:\\Orbit Tools\\orbit-mcp.exe';
 const indexDir = 'O:\\Custom index\\Orbit';
 const scanError = 'A readable USN journal is required for safe fast scans. Use a standard scan instead.';
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
@@ -18,6 +18,7 @@ async function checkDisplay(page) {
   const sunburst = page.getByRole('application', { name: /^Disk sunburst:/ });
   const treemap = page.getByRole('application', { name: /^Disk treemap:/ });
   await sunburst.waitFor();
+  assert.equal(await page.title(), 'Orbit');
   await button(page, 'Settings').click();
   assert.ok(await dialog.getByRole('radio', { name: 'Sunburst' }).isChecked());
   assert.equal(await remember.isChecked(), false);
@@ -34,6 +35,16 @@ async function checkDisplay(page) {
   await treemap.waitFor();
   assert.equal(await divider.getAttribute('aria-valuenow'), '59');
   assert.equal(await inspector.count(), 0);
+  // Simulate an upgrade. Reset below must also take precedence over the old entry.
+  await page.evaluate(() => {
+    localStorage.setItem('orbit.v2.display', localStorage.getItem('orbit.display'));
+    localStorage.removeItem('orbit.display');
+  });
+  await page.reload();
+  await treemap.waitFor();
+  assert.equal(await divider.getAttribute('aria-valuenow'), '59');
+  assert.equal(await inspector.count(), 0);
+  assert.ok(await page.evaluate(() => localStorage.getItem('orbit.display')));
   await page.keyboard.press('Control+,');
   assert.ok(await remember.isChecked());
   await button(dialog, 'Reset display').click();
@@ -55,8 +66,8 @@ async function checkConfiguration(dialog, args, override) {
     assert.equal(await config.evaluate(() => window.copied), json);
   }
   await generate(dialog).click();
-  await button(dialog, 'OpenCode v2').click();
-  const env = { ORBIT_V2_INDEX_DIR: override };
+  await button(dialog, 'OpenCode').click();
+  const env = { ORBIT_STORE_DIR: override };
   const orbit = { type: 'local', protocol: 'legacy', command: [executable, ...args] };
   if (override) orbit.environment = env;
   await checkCopy({ $schema: 'https://opencode.ai/config.json', mcp: { servers: { orbit } } });

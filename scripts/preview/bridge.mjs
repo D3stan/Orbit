@@ -100,7 +100,7 @@ export function installBridge({ indexed, now, readerError = null, journal = true
         return args.handler;
       case 'plugin:event|unlisten': return unregisterListener(args.event, args.eventId);
       case 'locations': return locations;
-      case 'mcp_setup': return { executable: 'C:\\Orbit v2\\orbit-mcp.exe', available: mcpAvailable, indexDir };
+      case 'mcp_setup': return { executable: 'C:\\Orbit Tools\\orbit-mcp.exe', available: mcpAvailable, indexDir };
       case 'pick_folder': return null;
       case 'stop': case 'reveal': return;
     }
