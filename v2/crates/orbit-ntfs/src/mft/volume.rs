@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, ensure};
-use orbit_core::{Entry, ROOT};
+use orbit_core::{Entry, NtfsEntry, ROOT};
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA};
 
 use super::record::{Extensions, Fields, FileRef, ParsedEntry, Record, Value};
@@ -138,6 +138,13 @@ impl<'a> Volume<'a> {
     }
 
     pub(super) fn read(&mut self, emit: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
+        self.read_ntfs(&mut |item| emit(item.entry))
+    }
+
+    pub(super) fn read_ntfs(
+        &mut self,
+        emit: &mut dyn FnMut(NtfsEntry) -> Result<()>,
+    ) -> Result<()> {
         let geo = self.geo;
         let mut scratch = vec![0; 16 + geo.record_size];
         let base = self
@@ -171,7 +178,7 @@ impl<'a> Volume<'a> {
                 if let Some(parsed) = parsed {
                     // Check only the final parse, including any FSCTL retry.
                     directories.check(&parsed, record_count)?;
-                    emit(parsed.entry)?;
+                    emit(parsed.into_ntfs())?;
                 }
             }
             offset += count as i64;
@@ -180,6 +187,16 @@ impl<'a> Volume<'a> {
     }
 
     pub(super) fn read_many(&mut self, ids: &[i64]) -> Result<Vec<Entry>> {
+        let entries = self
+            .read_many_ntfs(ids)?
+            .into_iter()
+            .map(|item| item.entry)
+            .collect();
+        check_cancel(self.cancel)?;
+        Ok(entries)
+    }
+
+    pub(super) fn read_many_ntfs(&mut self, ids: &[i64]) -> Result<Vec<NtfsEntry>> {
         let mut scratch = vec![0; 16 + self.geo.record_size];
         let mut entries = Vec::new();
         let mut directories = Directories::default();
@@ -187,7 +204,7 @@ impl<'a> Volume<'a> {
         for &id in ids {
             if let Some(parsed) = self.read_one(id, &mut scratch)? {
                 directories.check(&parsed, record_count)?;
-                entries.push(parsed.entry);
+                entries.push(parsed.into_ntfs());
             }
         }
         // A requested slot that was missing or a file cannot also serve as a
@@ -198,9 +215,9 @@ impl<'a> Volume<'a> {
         }
         // Only confirm the direct parent, once per slot. Its own ancestors
         // need not be in this change set, and it isn't part of the output.
-        for entry in &entries {
+        for item in &entries {
             check_cancel(self.cancel)?;
-            let id = entry.parent_id;
+            let id = item.entry.parent_id;
             if directories.missing(id) {
                 if let Some(parent) = self.read_one(id, &mut scratch)? {
                     directories.check_directory(&parent)?;
