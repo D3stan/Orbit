@@ -86,6 +86,8 @@ fn scan(dir: &Path) -> Result<()> {
     );
     ensure!(summary.journal, "Fast scan lost its elevated marker");
     let checkpoint = orbit_index::writer::checkpoint(&db)?;
+    let resumable = orbit_index::writer::ntfs_checkpoint(&db)?;
+    ensure!(checkpoint == resumable, "Missing directory generations");
     if summary.estimated {
         ensure!(checkpoint.is_none(), "Estimate has a checkpoint");
         let history: i64 = db.query_row("SELECT count(*) FROM history", [], |row| row.get(0))?;
@@ -94,6 +96,17 @@ fn scan(dir: &Path) -> Result<()> {
         return Ok(());
     }
     ensure!(checkpoint.is_some(), "Missing reconciled checkpoint");
-    println!("Reopened the completed index and verified the journal checkpoint.");
+    let history_ok: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history WHERE id=5 AND bytes=?1)",
+        [summary.bytes],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        history_ok,
+        "Root history does not match the reconciled scan"
+    );
+    println!(
+        "Reopened the completed index and verified the resumable checkpoint and root history."
+    );
     Ok(())
 }
