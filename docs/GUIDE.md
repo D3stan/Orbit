@@ -1,6 +1,6 @@
-# Orbit v2 for Windows — PREVIEW
+# Orbit for Windows
 
-Orbit shows where disk space goes and how folder sizes change over time. This Rust preview runs alongside C# v1 and keeps separate indexes. Scans are read-only for your files: Orbit writes its own local index and history, and never edits or deletes scanned files.
+Orbit shows where disk space goes and how folder sizes change over time. It writes its own local index and history and leaves your files untouched.
 
 ## First scan
 
@@ -44,11 +44,11 @@ Successful scans and updates save one folder-size snapshot per **UTC day** for u
 
 Standard scans skip junction targets and count one path per known NTFS file ID. Windows may temporarily prevent renaming directories during enumeration. Named streams, inaccessible files and filesystem overhead can cause differences from Windows disk usage. Parent sizes already include descendants. Map areas use logical bytes. Sizes use binary units (1 GiB = 1,024 MiB). IDs are decimal strings to preserve their precision.
 
-Orbit stores names, paths, sizes and timestamps in one unencrypted SQLite database per scanned root under `%LOCALAPPDATA%\Orbit\v2\Indexes`. File contents are excluded. Keep the directory private. Other software running as you or as administrator can read it. Orbit keeps v1 indexes and history separate and leaves them in place.
+Orbit stores names, paths, sizes and timestamps in one unencrypted SQLite database per scanned root. Fresh installations use `%LOCALAPPDATA%\Orbit\Data\Indexes`. Orbit continues to use an existing Rust preview store in place. Keep the directory private. Other software running as you or as administrator can read it.
 
-**Upgrading from an earlier v2 preview:** Once this build saves a scan, older previews cannot update that root’s index. Use the new build for future scans. Fast scans now record directory identities, so replacing a folder at the same path can appear as a removal and an addition in history.
+**Upgrading from an earlier preview:** Extract the app to a fresh folder. Use the new build for future scans, as older previews may be unable to update a newer index. Check your display preferences and regenerate MCP configuration if the executable path changed. Fast scans record directory identities, so replacing a folder at the same path can appear as a removal and an addition in history.
 
-The default store requires private permissions on a fixed local NTFS drive. To use another location, set `ORBIT_V2_INDEX_DIR` to an absolute, dedicated directory before starting each v2 program, including the MCP server. You manage permissions on Standard scan overrides. For Fast, the override must already exist and pass the same privacy checks as the default store. Orbit rejects links, shared permissions or unrelated files there. It leaves existing permissions unchanged. Fast scans can require more memory because SQLite keeps temporary sorts in memory.
+The default store requires private permissions on a fixed local NTFS drive. To use another location, set `ORBIT_STORE_DIR` to an absolute, dedicated directory before starting each Orbit program, including the MCP server. You manage permissions on Standard scan overrides. For Fast, the override must already exist and pass the same privacy checks as the default store. Orbit rejects links, shared permissions or unrelated files there. It leaves existing permissions unchanged. Fast scans can require more memory because SQLite keeps temporary sorts in memory.
 
 ### Optional MCP access
 
@@ -56,8 +56,8 @@ The default store requires private permissions on a fixed local NTFS drive. To u
 
 1. Scan a specific folder or drive. Open **Settings → MCP setup** and select the exact scans to share. Leaving everything unchecked generates a configuration that shares nothing.
 2. For a Fast index, review **Allow Fast indexes**. This permission applies to all selected locations, including future Fast scans that replace a Standard scan. Use separate server configurations to isolate permissions.
-3. Click **Generate configuration**. Choose **OpenCode v2** or **Generic MCP**, then **Copy configuration**. The generated JSON uses the executable next to the running desktop and includes `ORBIT_V2_INDEX_DIR` if set. Keep the package in that location or regenerate the configuration after moving it.
-4. In OpenCode v2, merge the `orbit` entry into `mcp.servers` in `opencode.json`. Other clients using `mcpServers` can use the generic entry. Keep existing servers. Paste the full JSON only into an empty configuration. Save and reload the client if required. For OpenCode, `opencode mcp list` shows the connection status.
+3. Click **Generate configuration**. Choose **OpenCode** or **Generic MCP**, then **Copy configuration**. The generated JSON uses the executable next to the running desktop and includes `ORBIT_STORE_DIR` for an explicit override. Keep the package in that location or regenerate the configuration after moving it.
+4. In OpenCode, merge the `orbit` entry into `mcp.servers` in `opencode.json`. Other clients using `mcpServers` can use the generic entry. Keep existing servers. Paste the full JSON only into an empty configuration. Save and reload the client if required. For OpenCode, `opencode mcp list` shows the connection status.
 5. Ask: “Use `orbit_volumes` to list the scans I shared.” Check that only the intended roots appear. Then try “Use `orbit_largest` to show the ten largest files in my shared folder.” For comparisons, `orbit_growth` needs history on different UTC days. Remove the client entry or its `--share` arguments and reload the client to revoke access. Closing Settings clears the wizard selections; it cannot change a configuration you already copied.
 
 To configure a client manually, launch `orbit-mcp.exe` over standard input/output with one `--share` per indexed root. For example, from the package directory:
@@ -69,17 +69,5 @@ To configure a client manually, launch `orbit-mcp.exe` over standard input/outpu
 The server provides read-only access to indexed metadata. Names and paths can reveal sensitive information, and your client may send results to a model provider. Share only roots you have permission to disclose. To narrow access, scan and share a specific folder instead of its entire drive.
 
 Sharing a standard index does **not** authorize access to a subsequent fast scan. Journal-backed indexes require the additional `--include-elevated` flag. `--share-all` covers current and future roots, so prefer individual `--share` arguments. The packaged `opencode.mcp.example.json` starts with no shares. To use it, adjust the executable path and add the chosen arguments as separate strings to its `command` array. No client registration is performed by Orbit.
-
-## Build from source
-
-On Windows x64 with stable Rust (MSVC via rustup), Visual Studio C++ Build Tools, the Windows SDK and Node.js 22.12+ with npm, run this in a regular PowerShell session from the repository root:
-
-```powershell
-.\v2\scripts\Publish.ps1 -Zip
-.\v2\scripts\Test-Package.ps1 -BinDir .\dist\Orbit-v2 -ZipPath .\dist\Orbit-v2.zip
-.\v2\scripts\Test-Mcp.ps1 -BinDir .\dist\Orbit-v2
-```
-
-The publish script builds the React interface, packages the Rust executables in `dist/Orbit-v2` and creates `dist/Orbit-v2.zip`. It embeds the packaged reader's SHA-256 digest in the Tauri desktop. The smoke tests use temporary files without elevation. For development, run `cargo test --workspace --locked` in `v2` after building the frontend. See the [integration contracts](CONTRACTS.md) and [desktop preview tests](scripts/preview/README.md) in a source checkout.
 
 **Preview limits:** This build is unsigned. Fast mode still needs testing across Windows versions, NTFS layouts and sustained monitoring workloads. Use Standard for routine evaluation.
