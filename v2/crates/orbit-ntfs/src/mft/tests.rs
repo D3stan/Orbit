@@ -113,6 +113,7 @@ struct Disk {
     requests: Vec<i64>,
     short_read: bool,
     short_control: bool,
+    fail_request: Option<i64>,
     use_record_sequence: bool,
     cancel_after_request: Option<(usize, Arc<AtomicBool>)>,
 }
@@ -131,6 +132,7 @@ impl Disk {
             requests: Vec::new(),
             short_read: false,
             short_control: false,
+            fail_request: None,
             use_record_sequence: false,
             cancel_after_request: None,
         }
@@ -197,6 +199,9 @@ impl Device for Disk {
         assert_eq!(code, 0x90068);
         let request = i64::from_le_bytes(input.try_into().unwrap());
         self.requests.push(request);
+        if self.fail_request == Some(request) {
+            return Err(std::io::Error::other("mock NTFS lookup failure")).context("control");
+        }
         if let Some((count, cancel)) = &self.cancel_after_request
             && self.requests.len() == *count
         {
@@ -581,6 +586,52 @@ fn stale_extensions_and_missing_listed_data_fail() {
     stale[22] ^= 1;
     disk.set(20, 1, [name("base"), resident(ATTRIBUTE_LIST, &stale)]);
     assert!(disk.many(&[20]).unwrap_err().is::<TreeChanged>());
+}
+
+#[test]
+fn stale_raw_extension_rechecks_the_base_once_and_respects_deletion() -> Result<()> {
+    for deleted in [false, true] {
+        let mut disk = fragmented(512, 1024, 512);
+        // The raw image still points at 21. NTFS has freed that extension and
+        // either moved the name into the base or deleted the file altogether.
+        disk.records.remove(&21);
+        if deleted {
+            disk.records.remove(&20);
+        } else {
+            disk.set(20, 1, [name("updated"), resident(DATA, &[3])]);
+        }
+        let entries = disk.read()?;
+        assert_eq!(disk.requests, [0, 15, 18, 19, 21, 20]);
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.id == 20)
+                .map(|e| (e.name.as_str(), e.size)),
+            (!deleted).then_some(("updated", 1))
+        );
+        assert_eq!(entries.last().unwrap().id, 24);
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_device_errors_are_fatal_even_if_the_base_was_deleted() {
+    let mut disk = fragmented(512, 1024, 512);
+    disk.records.remove(&20);
+    disk.fail_request = Some(21);
+    let error = disk.read().unwrap_err();
+    assert!(error.is::<std::io::Error>() && !error.is::<TreeChanged>());
+    assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
+
+    // A broken control response for the extension must also survive the
+    // outer raw-record recovery path, even when a second lookup could succeed.
+    disk.fail_request = None;
+    disk.requests.clear();
+    disk.edit(21)[0] = 0;
+    let error = disk.read().unwrap_err();
+    assert!(!error.is::<TreeChanged>());
+    assert!(format!("{error:#}").contains("Invalid FILE signature"));
+    assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
 }
 
 #[test]

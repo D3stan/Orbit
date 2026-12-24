@@ -166,15 +166,7 @@ impl<'a> Volume<'a> {
                 let parsed = if id == 0 {
                     mft_entry.take()
                 } else {
-                    let raw = Record::parse(bytes, id, geo.sector_size, None)
-                        .and_then(|record| self.entry(record));
-                    match raw {
-                        Ok(entry) => entry,
-                        Err(err) if err.is::<std::io::Error>() => return Err(err),
-                        // A live update can tear a record, change its signature or
-                        // race an extension lookup. Ask NTFS for a consistent copy.
-                        Err(_) => self.read_one(id, &mut scratch)?,
-                    }
+                    self.raw_entry(id, bytes, &mut scratch)?
                 };
                 if let Some(parsed) = parsed {
                     // Check only the final parse, including any FSCTL retry.
@@ -226,6 +218,32 @@ impl<'a> Volume<'a> {
             .with_context(|| format!("Invalid NTFS record {id}"))
     }
 
+    fn raw_entry(
+        &mut self,
+        id: i64,
+        bytes: &mut [u8],
+        scratch: &mut [u8],
+    ) -> Result<Option<ParsedEntry>> {
+        // Only the raw base and its references can be stale. Never turn a
+        // failed metadata read or a malformed FSCTL reply into a deletion.
+        let base = match Record::parse(bytes, id, self.geo.sector_size, None) {
+            Ok(Some(base)) if base.base.is_none() => base,
+            Ok(_) => return Ok(None),
+            Err(_) => return self.read_one(id, scratch),
+        };
+        let mut fields = Fields::default();
+        if fields.collect(&base, self.geo).is_err() {
+            return self.read_one(id, scratch);
+        }
+        let expects_data = match self.extend_fields(&base, &mut fields) {
+            Err(err) if err.is::<TreeChanged>() => return self.read_one(id, scratch),
+            result => result?,
+        };
+        fields
+            .finish(&base, expects_data)
+            .or_else(|_| self.read_one(id, scratch))
+    }
+
     fn get_record<'b>(&mut self, id: i64, scratch: &'b mut [u8]) -> Result<Option<Record<'b>>> {
         check_cancel(self.cancel)?;
         ensure!((0..=ID_MASK).contains(&id), "Invalid NTFS record number");
@@ -236,6 +254,7 @@ impl<'a> Volume<'a> {
         let n = self
             .device
             .control(FSCTL_GET_NTFS_FILE_RECORD, &id.to_le_bytes(), scratch)?;
+        check_cancel(self.cancel)?;
         // NTFS_FILE_RECORD_OUTPUT_BUFFER uses a 12-byte header, even though
         // the struct's trailing array and alignment occupy 16 bytes in C.
         ensure!(
@@ -264,12 +283,16 @@ impl<'a> Volume<'a> {
         let Some(base) = record.filter(|r| r.base.is_none()) else {
             return Ok(None);
         };
-        let geo = self.geo;
         let mut fields = Fields::default();
-        fields.collect(&base, geo)?;
-        let expects_data = fields.needs_list(&base)
-            && self.extensions(&base, false, |part| fields.collect(part, geo))?;
+        fields.collect(&base, self.geo)?;
+        let expects_data = self.extend_fields(&base, &mut fields)?;
         fields.finish(&base, expects_data)
+    }
+
+    fn extend_fields(&mut self, base: &Record<'_>, fields: &mut Fields) -> Result<bool> {
+        let geo = self.geo;
+        Ok(fields.needs_list(base)
+            && self.extensions(base, false, |part| fields.collect(part, geo))?)
     }
 
     fn mft_runs(&mut self, base: &Record<'_>) -> Result<Vec<Run>> {
