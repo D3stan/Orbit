@@ -198,6 +198,37 @@ fn partial_consumption_and_cancellation_close_session() -> Result<()> {
 }
 
 #[test]
+fn cancellation_abandons_a_pending_checkpoint_and_closes_the_pipe() -> Result<()> {
+    let (server, worker) = test_pair()?;
+    let mut client = Client {
+        pipe: Some(server),
+        drive: DRIVE.into(),
+    };
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| -> Result<()> {
+        let capture = scope.spawn(|| client.capture_cancellable(&cancel));
+        let receive = || {
+            worker.receive(
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(3),
+            )
+        };
+        assert_eq!(receive()?, Packet::Capture);
+        cancel.store(true, Ordering::Release);
+        // Withhold the reply. A cancelled capture must disconnect on its own.
+        assert!(receive().is_err());
+        let disconnected = !worker.connected();
+        drop(worker);
+        assert!(disconnected);
+        let error = capture.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        Ok(())
+    })?;
+    assert!(client.capture().is_err());
+    Ok(())
+}
+
+#[test]
 fn cancellation_interrupts_a_pending_read_and_a_silent_provider() -> Result<()> {
     use std::sync::OnceLock;
 

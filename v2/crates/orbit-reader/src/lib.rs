@@ -27,6 +27,10 @@ impl Client {
     pub fn drive(&self) -> &str {
         &self.drive
     }
+
+    pub fn capture(&mut self) -> Result<Cursor> {
+        self.capture_cancellable(&AtomicBool::new(false))
+    }
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -77,8 +81,9 @@ impl Client {
         Ok(result)
     }
 
-    pub fn capture(&mut self) -> Result<Cursor> {
-        self.request(Packet::Capture, &AtomicBool::new(false), |_, response| {
+    /// Cancelling while waiting for a checkpoint closes this session.
+    pub fn capture_cancellable(&mut self, cancel: &AtomicBool) -> Result<Cursor> {
+        self.request(Packet::Capture, cancel, |_, response| {
             let Packet::Checkpoint(cursor) = response else {
                 bail!("Expected NTFS checkpoint")
             };
@@ -153,7 +158,8 @@ impl Client {
         check_cancel(cancel)?;
         bail!("NTFS scans require Windows")
     }
-    pub fn capture(&mut self) -> Result<Cursor> {
+    pub fn capture_cancellable(&mut self, cancel: &AtomicBool) -> Result<Cursor> {
+        check_cancel(cancel)?;
         bail!("NTFS scans require Windows")
     }
     pub fn changed(&mut self, _: Cursor, _: Cursor, _: &AtomicBool) -> Result<Vec<i64>> {
