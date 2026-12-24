@@ -126,8 +126,8 @@ fn approve_ntfs(volume: &str, watch: bool) -> bool {
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub async fn scan(
-    app: AppHandle,
+pub async fn scan<R: tauri::Runtime>(
+    app: AppHandle<R>,
     access: State<'_, Access>,
     job: State<'_, Job>,
     volume: String,
