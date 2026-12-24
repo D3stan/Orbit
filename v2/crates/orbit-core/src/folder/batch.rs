@@ -6,7 +6,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ID_BOTH_DIR_INFO as Both,
 };
 
-pub(super) const RECORD_MASK: i64 = (1 << 48) - 1;
+const RECORD_MASK: i64 = (1 << 48) - 1;
 const SYNTHETIC: i64 = 1 << 62;
 
 pub(super) fn unix_seconds(ticks: i64) -> i64 {
@@ -40,6 +40,13 @@ pub(super) struct Record<'a> {
     id: i64,
 }
 
+// A published ID omits the NTFS sequence number, and synthetic IDs describe
+// paths. Keep the original identity separately for the check before descent.
+pub(super) enum DirectoryId {
+    FileReference(i64),
+    Created(i64),
+}
+
 impl<'a> Record<'a> {
     pub fn take(remaining: &mut &'a [u16], with_ids: bool) -> Result<Self> {
         let header = if with_ids {
@@ -68,18 +75,27 @@ impl<'a> Record<'a> {
             "Invalid directory component"
         );
         let id = if with_ids {
-            large_integer(data, offset_of!(Both, FileId)) & RECORD_MASK
+            large_integer(data, offset_of!(Both, FileId))
         } else {
             0
         };
         Ok(Self { data, name, id })
     }
 
+    pub fn directory_id(&self) -> DirectoryId {
+        if self.id != 0 {
+            DirectoryId::FileReference(self.id)
+        } else {
+            DirectoryId::Created(large_integer(self.data, offset_of!(Full, CreationTime)))
+        }
+    }
+
     pub fn entry(&self, parent_id: i64, seen: &mut HashSet<i64>) -> Option<Entry> {
         if matches!(self.name, [46] | [46, 46]) {
             return None;
         }
-        let id = if self.id == 0 {
+        let record = self.id & RECORD_MASK;
+        let id = if record == 0 {
             // Preserve v1's deterministic path IDs on FAT, ReFS and providers
             // without usable IDs. Keep them outside the NTFS record range.
             let hash = self.name.iter().fold(parent_id as u64, |hash, &c| {
@@ -90,8 +106,8 @@ impl<'a> Record<'a> {
                 id = id.checked_add(1).unwrap_or(SYNTHETIC);
             }
             id
-        } else if seen.insert(self.id) {
-            self.id
+        } else if seen.insert(record) {
+            record
         } else {
             return None; // Only count the first NTFS hard link.
         };
@@ -141,9 +157,11 @@ mod tests {
         }
         let mut data = words.as_slice();
         let mut seen = HashSet::new();
-        let entry = Record::take(&mut data, true)?
-            .entry(ROOT, &mut seen)
-            .unwrap();
+        let record = Record::take(&mut data, true)?;
+        assert!(
+            matches!(record.directory_id(), DirectoryId::FileReference(id) if id == (-1i64 << 48) | 193)
+        );
+        let entry = record.entry(ROOT, &mut seen).unwrap();
         assert_eq!(
             (entry.id, entry.size, entry.allocated, entry.modified_utc),
             (193, 1 << 32, 4096, 1)
@@ -156,11 +174,14 @@ mod tests {
     #[test]
     fn full_and_missing_ids_share_stable_fallback() -> Result<()> {
         let mut words = [0; 54];
+        words[4] = 23; // CreationTime
         words[30] = 2;
         words[34] = b'a' as u16;
         words[52] = b'a' as u16;
         let full = Record::take(&mut words.as_slice(), false)?;
         let both = Record::take(&mut words.as_slice(), true)?;
+        assert!(matches!(full.directory_id(), DirectoryId::Created(23)));
+        assert!(matches!(both.directory_id(), DirectoryId::Created(23)));
         let mut seen = HashSet::new();
         let id = full.entry(ROOT, &mut seen).unwrap().id;
         assert_eq!(id, SYNTHETIC | (100 * 1_099_511_628_211));

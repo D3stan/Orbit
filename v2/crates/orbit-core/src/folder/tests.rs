@@ -3,13 +3,19 @@ use crate::ROOT;
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{
+        fs::{OpenOptionsExt, symlink_dir},
+        io::AsRawHandle,
+    },
     process::Command,
     sync::atomic::Ordering,
     time::{Duration, UNIX_EPOCH},
 };
 use tempfile::tempdir;
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+};
 
 fn collect(root: &Path) -> Result<(i64, Vec<Entry>)> {
     let mut rows = Vec::new();
@@ -113,6 +119,31 @@ fn inaccessible_child_counts_once_and_bad_roots_fail() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn counts_a_vanished_child_and_reports_the_root_volume() -> Result<()> {
+    let sandbox = tempdir()?;
+    let root = sandbox.path();
+    let handle = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the directory handle and writable output remain live during the call.
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let child = root.join("gone");
+    fs::create_dir(&child)?;
+    let result = scan_with_serial(root, &AtomicBool::new(false), &mut |entry| {
+        if entry.name == "gone" {
+            fs::remove_dir(&child)?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(result, (1, info.dwVolumeSerialNumber));
+    Ok(())
+}
+
 fn make_junction(sandbox: &Path) -> Result<()> {
     let target = sandbox.join("target");
     fs::create_dir(&target)?;
@@ -135,7 +166,99 @@ fn rejects_junction_root_and_lists_child_junction_as_leaf() -> Result<()> {
     assert_eq!((skipped, rows.len()), (0, 2));
     assert!(rows[1].is_directory && rows[1].reparse);
     assert!(collect(&root.join("link")).is_err());
+    fs::create_dir_all(sandbox.path().join(r"target\nested\selected"))?;
+    let below = root.join(r"link\nested\selected");
+    let error = scan(&below, &AtomicBool::new(false), &mut |_| {
+        panic!("emitted through a junction")
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("junction"), "{error:#}");
     fs::remove_dir(root.join("link"))?;
+    Ok(())
+}
+
+#[test]
+fn rejects_root_below_a_directory_symlink_when_creation_is_allowed() -> Result<()> {
+    let sandbox = tempdir()?;
+    let target = sandbox.path().join("target");
+    let link = sandbox.path().join("link");
+    fs::create_dir_all(target.join("selected"))?;
+    match symlink_dir(&target, &link) {
+        // Standard accounts need Developer Mode for unprivileged symlink creation.
+        Err(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => return Ok(()),
+        result => result?,
+    }
+    let result = scan(&link.join("selected"), &AtomicBool::new(false), &mut |_| {
+        panic!("emitted through a symlink")
+    });
+    assert!(result.is_err());
+    fs::remove_dir(link)?;
+    Ok(())
+}
+
+#[test]
+fn returns_to_the_correct_parent_across_sibling_branches() -> Result<()> {
+    let sandbox = tempdir()?;
+    for branch in ["a", "b", "c"] {
+        for child in ["left", "right"] {
+            let dir = sandbox.path().join(branch).join(child);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(format!("{branch}-{child}")), b"x")?;
+        }
+    }
+    let (skipped, rows) = collect(sandbox.path())?;
+    assert_eq!((skipped, rows.len()), (0, 16));
+    let parent = |row: &Entry| rows.iter().find(|r| r.id == row.parent_id).unwrap();
+    for file in rows.iter().filter(|row| !row.is_directory) {
+        let dir = parent(file);
+        let branch = parent(dir);
+        assert_eq!(file.name, format!("{}-{}", branch.name, dir.name));
+    }
+    Ok(())
+}
+
+#[test]
+fn skips_a_plain_directory_substituted_before_descent() -> Result<()> {
+    let sandbox = tempdir()?;
+    let root = sandbox.path().join("root");
+    let child = root.join("child");
+    let other = sandbox.path().join("other");
+    fs::create_dir_all(&child)?;
+    fs::create_dir(&other)?;
+    fs::write(other.join("unseen"), b"x")?;
+    let skipped = scan(&root, &AtomicBool::new(false), &mut |entry| {
+        assert_ne!(entry.name, "unseen");
+        if entry.name == "child" {
+            fs::rename(&child, sandbox.path().join("old"))?;
+            fs::rename(&other, &child)?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(skipped, 1);
+    Ok(())
+}
+
+#[test]
+fn pins_the_active_parent_until_its_descendants_are_read() -> Result<()> {
+    let sandbox = tempdir()?;
+    let root = sandbox.path().join("root");
+    let parent = root.join("parent");
+    let moved = sandbox.path().join("moved");
+    fs::create_dir_all(parent.join("child"))?;
+    fs::write(parent.join(r"child\seen"), b"x")?;
+    let mut checked = false;
+    let mut seen = false;
+    let skipped = scan(&root, &AtomicBool::new(false), &mut |entry| {
+        if entry.name == "child" {
+            assert!(fs::rename(&parent, &moved).is_err());
+            checked = true;
+        }
+        seen |= entry.name == "seen";
+        Ok(())
+    })?;
+    assert!(checked && seen);
+    assert_eq!(skipped, 0);
+    fs::rename(parent, moved)?;
     Ok(())
 }
 
