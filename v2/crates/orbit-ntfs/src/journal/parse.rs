@@ -3,9 +3,16 @@ use std::mem::offset_of;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
-use orbit_core::{Cursor, InvalidJournal};
+use orbit_core::{Cursor, InvalidJournal, JournalSlot};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows_sys::Win32::System::Ioctl::{
-    USN_PAGE_SIZE, USN_RECORD_V2, USN_RECORD_V3, USN_RECORD_V4,
+    USN_PAGE_SIZE, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_COMPRESSION_CHANGE,
+    USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION,
+    USN_REASON_DESIRED_STORAGE_CLASS_CHANGE, USN_REASON_EA_CHANGE, USN_REASON_ENCRYPTION_CHANGE,
+    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_INDEXABLE_CHANGE,
+    USN_REASON_INTEGRITY_CHANGE, USN_REASON_NAMED_DATA_EXTEND, USN_REASON_NAMED_DATA_OVERWRITE,
+    USN_REASON_NAMED_DATA_TRUNCATION, USN_REASON_SECURITY_CHANGE, USN_RECORD_V2, USN_RECORD_V3,
+    USN_RECORD_V4,
 };
 
 use super::{Churn, MAX_IDS, check_cancel};
@@ -16,6 +23,68 @@ const SLOT_MASK: i64 = 0x0000_ffff_ffff_ffff;
 const V2_HEADER: usize = offset_of!(USN_RECORD_V2, FileName);
 const V3_HEADER: usize = offset_of!(USN_RECORD_V3, FileName);
 const V4_HEADER: usize = offset_of!(USN_RECORD_V4, Extents);
+
+// Treat create/delete, either side of a rename, link, reparse, object ID,
+// stream, transacted and unknown changes as potentially structural.
+const NON_STRUCTURAL: u32 = USN_REASON_CLOSE
+    | USN_REASON_DATA_OVERWRITE
+    | USN_REASON_DATA_EXTEND
+    | USN_REASON_DATA_TRUNCATION
+    | USN_REASON_NAMED_DATA_OVERWRITE
+    | USN_REASON_NAMED_DATA_EXTEND
+    | USN_REASON_NAMED_DATA_TRUNCATION
+    | USN_REASON_BASIC_INFO_CHANGE
+    | USN_REASON_EA_CHANGE
+    | USN_REASON_SECURITY_CHANGE
+    | USN_REASON_COMPRESSION_CHANGE
+    | USN_REASON_ENCRYPTION_CHANGE
+    | USN_REASON_INDEXABLE_CHANGE
+    | USN_REASON_INTEGRITY_CHANGE
+    | USN_REASON_DESIRED_STORAGE_CLASS_CHANGE;
+
+pub(super) struct Evidence {
+    pub slot: JournalSlot,
+    // Only named records supply a type, and only within one generation.
+    named_directory: Option<bool>,
+}
+
+impl Evidence {
+    pub(super) fn new(id: i64, sequence: u16) -> Self {
+        Self {
+            slot: JournalSlot {
+                id,
+                first: sequence,
+                last: sequence,
+                ..JournalSlot::default()
+            },
+            named_directory: None,
+        }
+    }
+
+    fn observe(&mut self, sequence: u16, directory: Option<bool>, reason: u32) {
+        let slot = &mut self.slot;
+        // A return to any earlier generation necessarily includes a decrease.
+        // Keep that evidence even if later sequences increase again.
+        slot.ambiguous |= sequence == 0 || sequence < slot.last;
+        if sequence != slot.last {
+            slot.reused = true;
+            slot.last = sequence;
+            slot.deleted = false;
+            self.named_directory = None;
+        }
+        if let Some(directory) = directory {
+            slot.ambiguous |= self.named_directory.is_some_and(|prior| prior != directory);
+            self.named_directory = Some(directory);
+            slot.directory |= directory;
+        }
+        // Reasons can accumulate through CLOSE, including CREATE | DELETE for
+        // a short-lived file. A fresh create after deletion contradicts the ID.
+        let delete = reason & USN_REASON_FILE_DELETE != 0;
+        slot.ambiguous |= slot.deleted && !delete && reason & USN_REASON_FILE_CREATE != 0;
+        slot.deleted |= delete;
+        slot.structural |= reason & !NON_STRUCTURAL != 0;
+    }
+}
 
 // All offsets are byte offsets. The returned buffers need not be aligned for Rust structs.
 fn field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]> {
@@ -86,7 +155,7 @@ impl State {
         page: &[u8],
         start: i64,
         end: i64,
-        ids: &mut HashMap<i64, (u16, bool)>,
+        ids: &mut HashMap<i64, Evidence>,
         cancel: &AtomicBool,
     ) -> Result<i64> {
         // Use NTFS's continuation USN because padding may separate journal records.
@@ -113,10 +182,10 @@ impl State {
             let length = u32::from_le_bytes(field(rest, 0)?) as usize;
             let major = u16::from_le_bytes(field(rest, 4)?);
             ensure!((min..=max).contains(&major), InvalidJournal::Version);
-            let header = match major {
-                2 => V2_HEADER,
-                3 => V3_HEADER,
-                4 => V4_HEADER,
+            let (header, reason_offset) = match major {
+                2 => (V2_HEADER, offset_of!(USN_RECORD_V2, Reason)),
+                3 => (V3_HEADER, offset_of!(USN_RECORD_V3, Reason)),
+                4 => (V4_HEADER, offset_of!(USN_RECORD_V4, Reason)),
                 _ => bail!(InvalidJournal::Version),
             };
             ensure!(
@@ -140,13 +209,14 @@ impl State {
                     InvalidJournal::FileId
                 );
             }
-            if major == 4 {
+            let directory = if major == 4 {
                 let count = usize::from(u16::from_le_bytes(field(record, 60)?));
                 let size = usize::from(u16::from_le_bytes(field(record, 62)?));
                 ensure!(
                     size >= 16 && count <= (length - header) / size,
                     InvalidJournal::Extents
                 );
+                None
             } else {
                 let bytes = usize::from(u16::from_le_bytes(field(record, header - 4)?));
                 let offset = usize::from(u16::from_le_bytes(field(record, header - 2)?));
@@ -154,26 +224,21 @@ impl State {
                     (offset | bytes) & 1 == 0 && offset >= header && offset + bytes <= length,
                     InvalidJournal::Name
                 );
-            }
+                let attributes = u32::from_le_bytes(field(record, header - 8)?);
+                Some(attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+            };
 
-            // Slots are sufficient for looking up the current record. A different
-            // directory in the same slot, however, must never inherit an earlier
-            // directory's subtree. Ask the engine to rebuild in this rare case.
+            let reason = u32::from_le_bytes(field(record, reason_offset)?);
             let reference = u64::from_le_bytes(field(record, 8)?);
             let slot = reference as i64 & SLOT_MASK;
             let sequence = (reference >> 48) as u16;
-            let directory =
-                major != 4 && u32::from_le_bytes(field(record, header - 8)?) & 0x10 != 0;
             ensure!(
                 ids.len() < MAX_IDS || ids.contains_key(&slot),
                 Churn::TooManyChanges
             );
-            let prior = ids.entry(slot).or_insert((sequence, directory));
-            ensure!(
-                prior.0 == sequence || !(directory || prior.1),
-                Churn::DirectoryReused
-            );
-            *prior = (sequence, directory || prior.1);
+            ids.entry(slot)
+                .or_insert_with(|| Evidence::new(slot, sequence))
+                .observe(sequence, directory, reason);
         }
         Ok(next)
     }

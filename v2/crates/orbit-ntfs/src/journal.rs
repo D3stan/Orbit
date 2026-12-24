@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
-use orbit_core::Cursor;
+use orbit_core::{Cursor, JournalSlot};
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
     NTFS_VOLUME_DATA_BUFFER, READ_USN_JOURNAL_DATA_V0, READ_USN_JOURNAL_DATA_V1,
@@ -60,6 +60,7 @@ pub fn capture(drive: &str) -> Result<Cursor> {
 /// Return sorted, distinct 48-bit MFT slots changed in `[from.next_usn, to.next_usn)`.
 /// An unavailable interval, more than 256 MiB of journal, or more than 100,000
 /// changed slots fails the entire read so the caller can rebuild the index.
+/// This ID-only API also rejects directory slot reuse.
 pub fn changed(drive: &str, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
     check_cancel(cancel)?;
     check_interval(from, to)?;
@@ -76,9 +77,18 @@ impl Volume {
     }
 
     pub fn changed(&mut self, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
-        check_cancel(cancel)?;
-        check_interval(from, to)?;
         collect(self, from, to, cancel)
+    }
+
+    /// Return one summary per changed slot, sorted by ID, for `[from, to)`.
+    /// Reuse is evidence for the caller to reconcile with current MFT records.
+    pub fn journal_slots(
+        &mut self,
+        from: Cursor,
+        to: Cursor,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<JournalSlot>> {
+        collect_slots(self, from, to, cancel)
     }
 }
 
@@ -141,6 +151,26 @@ fn collect(
     to: Cursor,
     cancel: &AtomicBool,
 ) -> Result<Vec<i64>> {
+    // An ID-only caller cannot distinguish the old and new directory trees.
+    // Report reuse only after checking the entire interval and final state.
+    let slots = collect_slots(volume, from, to, cancel)?;
+    ensure!(
+        !slots.iter().any(|slot| slot.directory && slot.reused),
+        Churn::DirectoryReused
+    );
+    let ids = slots.into_iter().map(|slot| slot.id).collect();
+    check_cancel(cancel)?;
+    Ok(ids)
+}
+
+fn collect_slots(
+    volume: &mut impl Device,
+    from: Cursor,
+    to: Cursor,
+    cancel: &AtomicBool,
+) -> Result<Vec<JournalSlot>> {
+    check_cancel(cancel)?;
+    check_interval(from, to)?;
     let state = query(volume, cancel)?;
     state.validate(from, to)?;
     if from == to {
@@ -194,8 +224,8 @@ fn collect(
         ..to
     };
     query(volume, cancel)?.validate(from, observed)?;
-    let mut slots: Vec<_> = ids.into_keys().collect();
-    slots.sort_unstable();
+    let mut slots: Vec<_> = ids.into_values().map(|evidence| evidence.slot).collect();
+    slots.sort_unstable_by_key(|slot| slot.id);
     check_cancel(cancel)?;
     Ok(slots)
 }
