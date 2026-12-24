@@ -2439,7 +2439,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbit-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "orbit-core",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "orbit-core",
@@ -2497,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "orbit-core",
@@ -2509,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-index"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "orbit-core",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "orbit-core",
@@ -2530,11 +2530,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "time",
 ]
 
 [[package]]
 name = "orbit-ntfs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "orbit-core",
@@ -2543,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-reader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "orbit-core",
