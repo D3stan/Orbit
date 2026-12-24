@@ -94,15 +94,15 @@
 .elevated-consent { background: #ffb6670a; border-color: #ffb66745; }
 .elevated-consent strong, .settings-content .fast-warning { color: var(--amber); }
 .settings-content .fast-warning { margin-top: 6px; }
-.client-choices { align-self: start; display: flex; padding: 3px; gap: 3px; border-radius: 8px; background: var(--canvas); }
+.client-choices { align-self: start; display: flex; flex-wrap: wrap; padding: 3px; gap: 3px; border-radius: 8px; background: var(--canvas); }
 .client-choices button { border-radius: 6px; padding: 6px 13px; color: var(--subtle); font-size: 12px; }
 .client-choices button:hover { background: #ffffff0c; }
 .client-choices button[aria-pressed=true] { background: var(--control); color: var(--ink); }
-.config-preview textarea {
+.mcp-exclusions { display: flex; flex-direction: column; gap: 5px; }
+.config-preview textarea, .mcp-exclusions textarea {
   display: block;
   width: 100%;
-  height: clamp(125px, 22vh, 185px);
-  padding: 12px;
+  padding: 8px 11px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: #18191d;
@@ -110,10 +110,21 @@
   font: 12px/1.5 Consolas, monospace;
   user-select: text;
   resize: vertical;
+}
+.mcp-exclusions textarea { min-height: 52px; color: var(--ink); }
+.mcp-exclusions textarea::placeholder { color: var(--muted); }
+.mcp-exclusions textarea[aria-invalid=true] { border-color: var(--amber); }
+.config-preview textarea {
+  height: clamp(125px, 22vh, 185px);
   min-height: 95px;
   margin-bottom: 10px;
 }
 .settings-content .agent-prompt { border-left: 2px solid var(--blue); padding: 5px 11px; margin: 7px 0; color: var(--ink); background: #4d96ff0d; }
+@media (max-height: 735px) {
+  .settings-content:has(.mcp-privacy, .config-preview) { padding: 14px 20px; gap: 10px; }
+  .scan-picker label, .elevated-consent { padding: 8px 11px; }
+  .config-preview textarea { height: 118px; }
+}
 @media (max-width: 670px) {
   .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: calc(92vh - 56px); }
   .settings-body nav { flex-direction: row; border-right: none; border-bottom: 1px solid var(--line); padding: 6px; }
