@@ -524,6 +524,133 @@ mod tests {
     }
 
     #[test]
+    fn v4_keeps_mft_sequences_separate_from_record_numbers() -> Result<()> {
+        assert_eq!(Packet::Hello(b'X').encode()?, [3, 0, 0, 0, 1, 4, b'X']);
+        assert!(Packet::decode(&[1, 3, b'X']).is_err());
+        let packet = Packet::Entries(vec![
+            sample(),
+            NtfsEntry {
+                sequence: 0,
+                parent_sequence: 0,
+                ..sample()
+            },
+        ]);
+        let frame = packet.encode()?;
+        assert_eq!(&frame[5..13], &MAX_ID.to_le_bytes());
+        assert_eq!(&frame[13..21], &5_i64.to_le_bytes());
+        assert_eq!(&frame[21..25], &[0xff, 0xff, 0x34, 0x12]);
+        assert_eq!(receive(&frame)?, packet);
+        for offset in [5, 13] {
+            let mut malformed = frame.clone();
+            malformed[offset + 6] = 1; // Sequence bits in a slot ID.
+            assert!(receive(&malformed).is_err());
+        }
+        let mut malformed = frame;
+        malformed[25 + 3 * 8] |= 4; // Reserved entry flag.
+        assert!(receive(&malformed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn journal_evidence_preserves_ambiguity_and_generation_changes() -> Result<()> {
+        let packet = Packet::Slots(vec![
+            JournalSlot {
+                id: 0,
+                ambiguous: true,
+                ..Default::default()
+            },
+            JournalSlot {
+                id: 1,
+                first: 0x1234,
+                last: 0x1234,
+                directory: true,
+                reused: true,
+                ambiguous: true,
+                ..Default::default()
+            },
+            JournalSlot {
+                id: MAX_ID,
+                first: u16::MAX,
+                last: 1,
+                reused: true,
+                deleted: true,
+                ambiguous: true,
+                structural: true,
+                ..Default::default()
+            },
+        ]);
+        let frame = packet.encode()?;
+        assert_eq!(frame.len(), 5 + 3 * SLOT_BYTES);
+        assert_eq!(frame[4], 7);
+        assert_eq!(frame[4 + SLOT_BYTES], 0x08);
+        assert_eq!(frame[4 + 2 * SLOT_BYTES], 0x0b);
+        assert_eq!(&frame[frame.len() - 5..], &[0xff, 0xff, 1, 0, 0x1e]);
+        assert_eq!(receive(&frame)?, packet);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_slot_evidence_is_rejected_on_both_sides() {
+        for (id, first, last, flags) in [
+            (-1, 1, 1, 0),
+            (MAX_ID + 1, 1, 1, 0),
+            (1, 0, 0, 0), // Unknown without ambiguity.
+            (1, 0, 2, 2),
+            (1, 1, 2, 0), // Missing reuse flag.
+            (1, 1, 2, 8), // Ambiguity does not erase reuse.
+            (1, 2, 1, 2), // Regression without ambiguity.
+            (1, 2, 2, 2), // Wrap back to the first generation.
+            (1, 1, 1, 4), // Delete is a structural change.
+        ] {
+            let slot = JournalSlot {
+                id,
+                first,
+                last,
+                reused: flags & 2 != 0,
+                deleted: flags & 4 != 0,
+                ambiguous: flags & 8 != 0,
+                ..Default::default()
+            };
+            assert!(Packet::Slots(vec![slot]).encode().is_err());
+            let mut bytes = vec![7];
+            bytes.extend(id.to_le_bytes());
+            bytes.extend(first.to_le_bytes());
+            bytes.extend(last.to_le_bytes());
+            bytes.push(flags);
+            assert!(Packet::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn journal_slots_require_complete_ordered_records_and_known_flags() -> Result<()> {
+        let slot = JournalSlot {
+            id: 7,
+            first: 1,
+            last: 1,
+            ..Default::default()
+        };
+        let frame = Packet::Slots(vec![slot]).encode()?;
+        for len in 1..SLOT_BYTES {
+            assert!(Packet::decode(&frame[4..5 + len]).is_err());
+        }
+        for reserved in [0x20, 0x40, 0x80] {
+            let mut malformed = frame.clone();
+            *malformed.last_mut().unwrap() |= reserved;
+            assert!(receive(&malformed).is_err());
+        }
+        for id in [slot.id, slot.id - 1] {
+            let next = JournalSlot { id, ..slot };
+            assert!(Packet::Slots(vec![slot, next]).encode().is_err());
+            let mut bytes = frame[4..].to_vec();
+            bytes.extend_from_slice(&Packet::Slots(vec![next]).encode()?[5..]);
+            assert!(Packet::decode(&bytes).is_err());
+        }
+        let slots = (0..=MAX_IDS as i64).map(|id| JournalSlot { id, ..slot });
+        assert!(Packet::Slots(slots.collect()).encode().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn only_single_components_cross_the_pipe() {
         for name in ["", ".", "..", "a/b", r"a\b", "a\0b", "a:b"] {
             let mut entry = sample();
@@ -596,6 +723,10 @@ mod tests {
         let maximum = Packet::ReadMany(vec![MAX_ID; MAX_IDS]);
         assert_eq!(receive(&maximum.encode().unwrap()).unwrap(), maximum);
         assert!(Packet::ReadMany(vec![0; MAX_IDS + 1]).encode().is_err());
+        // A longer request now fits inside the transport's journal reply limit.
+        let mut bytes = maximum.encode().unwrap();
+        bytes.extend(0_i64.to_le_bytes());
+        assert!(Packet::decode(&bytes[4..]).is_err());
         assert!(
             Packet::Entries(vec![sample(); MAX_ENTRIES + 1])
                 .encode()
