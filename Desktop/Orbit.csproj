@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationIcon Condition="Exists('Orbit.ico')">Orbit.ico</ApplicationIcon>
+    <AssemblyName>Orbit</AssemblyName>
+    <RootNamespace>Orbit.Desktop</RootNamespace>
+    <Description>Read-only disk usage explorer</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/Orbit.Core.csproj" />
+    <Resource Include="Orbit.ico" />
+  </ItemGroup>
+</Project>

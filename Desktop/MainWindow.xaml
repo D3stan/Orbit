@@ -1,0 +1,114 @@
+<Window x:Class="Orbit.Desktop.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Orbit.Desktop"
+    Title="Orbit" Icon="Orbit.ico" Width="1420" Height="900" MinWidth="960" MinHeight="650" WindowStartupLocation="CenterScreen"
+    FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="13" Foreground="#F3F4F7" Background="#17181C" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display"
+    Loaded="OnLoaded" PreviewKeyDown="OnKey" Closing="OnClosing">
+    <Window.Resources><ResourceDictionary Source="Theme.xaml"/></Window.Resources>
+    <Grid Background="#17181C">
+        <Grid.ColumnDefinitions><ColumnDefinition x:Name="LeftColumn" Width="241"/><ColumnDefinition Width="*"/><ColumnDefinition x:Name="RightColumn" Width="294"/></Grid.ColumnDefinitions>
+        <Border Background="{StaticResource Pane}" BorderBrush="{StaticResource Hair}" BorderThickness="0,0,1,0" ClipToBounds="True">
+            <DockPanel Margin="11,0,11,10">
+                <DockPanel DockPanel.Dock="Top" Margin="10,17,9,5">
+                    <TextBlock DockPanel.Dock="Right" Text="READ ONLY" Foreground="#95C7FF" Background="#28394F" FontSize="10" FontWeight="SemiBold" Padding="6,3" VerticalAlignment="Center"/>
+                    <StackPanel Orientation="Horizontal"><Image Source="{Binding Icon, RelativeSource={RelativeSource AncestorType=Window}}" Width="26" Height="26"/><TextBlock Text="Orbit" FontWeight="SemiBold" FontSize="19" Margin="8,0,0,0"/></StackPanel>
+                </DockPanel>
+                <StackPanel DockPanel.Dock="Bottom">
+                    <Border Height="1" Background="{StaticResource Hair}" Margin="0,8,0,8"/>
+                    <Button x:Name="Review" Style="{StaticResource Nav}" Click="ShowReview" ToolTip="Review items saved for this session. Orbit cannot delete files.">
+                        <DockPanel><TextBlock Style="{StaticResource Glyph}" Text="&#xE8FD;" Margin="0,0,12,0"/><StackPanel><TextBlock FontWeight="SemiBold" Text="Review list"/><TextBlock x:Name="ReviewCount" Style="{StaticResource Caption}" Text="No items saved"/></StackPanel></DockPanel>
+                    </Button>
+                </StackPanel>
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource Section}" Text="Drives"/><StackPanel x:Name="Drives"/>
+                        <TextBlock Style="{StaticResource Section}" Text="Smart Locations"/><StackPanel x:Name="Locations"/>
+                        <TextBlock x:Name="RecentHeading" Style="{StaticResource Section}" Text="Recent Scans"/><StackPanel x:Name="Recents"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </DockPanel>
+        </Border>
+        <Grid Grid.Column="1">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="56*" MinHeight="180"/><RowDefinition Height="5"/><RowDefinition Height="44*" MinHeight="142"/></Grid.RowDefinitions>
+            <DockPanel Height="56" Margin="12,0" LastChildFill="False">
+                <Button Style="{StaticResource Icon}" ToolTip="Toggle locations" Click="ToggleLeft" Content="&#xE700;"/>
+                <Border Background="{StaticResource Surface}" CornerRadius="9" VerticalAlignment="Center" Margin="6,0,0,0"><StackPanel Orientation="Horizontal">
+                    <Button Style="{StaticResource Icon}" x:Name="Back" ToolTip="Back (Alt+Left)" Click="GoBack" Content="&#xE76B;"/>
+                    <Button Style="{StaticResource Icon}" x:Name="Forward" ToolTip="Forward (Alt+Right)" Click="GoForward" Content="&#xE76C;"/>
+                    <Button Style="{StaticResource Icon}" x:Name="Up" ToolTip="Parent folder (Alt+Up)" Click="GoUp" Content="&#xE74A;"/>
+                </StackPanel></Border>
+                <Button DockPanel.Dock="Right" Style="{StaticResource Icon}" ToolTip="Toggle inspector" Click="ToggleRight" Content="&#xE8A4;"/>
+                <Border DockPanel.Dock="Right" Background="{StaticResource Surface}" CornerRadius="9" VerticalAlignment="Center" Margin="7,0"><StackPanel Orientation="Horizontal">
+                    <Button x:Name="Sun" Style="{StaticResource Icon}" ToolTip="Sunburst" Click="SetMap" Background="#424650"><Path Stroke="White" StrokeThickness="1.25" Data="M 8,0.7 A7.3,7.3 0 1 1 7.99,0.7 M8,4 A4,4 0 1 1 7.99,4 M8,0.7 V8 L13,13 M4,8 H0.7"/></Button>
+                    <Button x:Name="Tiles" Style="{StaticResource Icon}" ToolTip="Treemap" Click="SetMap" Content="&#xECA5;"/>
+                </StackPanel></Border>
+                <Border DockPanel.Dock="Right" Background="{StaticResource Surface}" CornerRadius="9" VerticalAlignment="Center"><StackPanel Orientation="Horizontal">
+                    <Button Style="{StaticResource Icon}" x:Name="Choose" Click="ChooseFolder" ToolTip="Choose folder (Ctrl+O)" Content="&#xE8B7;"/>
+                    <Button Style="{StaticResource Icon}" x:Name="Rescan" Click="RefreshClick" ToolTip="Refresh (F5)" Content="&#xE72C;"/>
+                    <Button Style="{StaticResource Icon}" x:Name="Compare" Click="CompareClick" ToolTip="Compare daily scans" Content="&#xE8D4;"/>
+                </StackPanel></Border>
+            </DockPanel>
+            <Border Grid.Row="1" Padding="20,3,20,14" BorderBrush="{StaticResource Hair}" BorderThickness="0,0,0,1">
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <StackPanel><TextBlock x:Name="Heading" FontSize="20" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/><TextBlock x:Name="Subheading" Margin="0,3,0,0" Style="{StaticResource Caption}"/><StackPanel x:Name="Crumbs" Orientation="Horizontal" Margin="-6,11,0,0" ClipToBounds="True"/></StackPanel>
+                    <StackPanel Grid.Column="1" Margin="12,0,0,0"><TextBlock x:Name="WhenLabel" Style="{StaticResource Caption}" HorizontalAlignment="Right"/><TextBlock x:Name="When" HorizontalAlignment="Right" FontSize="12" Margin="0,3,0,9"/><StackPanel Orientation="Horizontal" x:Name="Stats" HorizontalAlignment="Right"/></StackPanel>
+                </Grid>
+            </Border>
+            <Border Grid.Row="2" x:Name="StatusBox" Visibility="Collapsed" Background="#202E42" Padding="16,7">
+                <DockPanel><Button DockPanel.Dock="Right" x:Name="Dismiss" Click="DismissClick" Style="{StaticResource Flat}" Padding="7,2" Content="Dismiss"/><TextBlock x:Name="Status" VerticalAlignment="Center" Foreground="#BBDBFF" FontSize="12" TextWrapping="Wrap"/></DockPanel>
+            </Border>
+            <Grid Grid.Row="3" Margin="13,9,13,4" ClipToBounds="True">
+                <local:DiskMap x:Name="Map"/>
+                <Border x:Name="HoverBox" Background="#EE25272D" Padding="12,9" CornerRadius="9" MaxWidth="190" VerticalAlignment="Top" HorizontalAlignment="Left" IsHitTestVisible="False" Visibility="Collapsed">
+                    <StackPanel><TextBlock x:Name="HoverTitle" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/><TextBlock x:Name="HoverSize" Margin="0,3,0,0" Style="{StaticResource Caption}"/></StackPanel>
+                </Border>
+                <StackPanel x:Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
+                    <TextBlock Style="{StaticResource Glyph}" FontSize="44" HorizontalAlignment="Center" Foreground="{StaticResource Blue}" Text="&#xE8B7;"/>
+                    <TextBlock x:Name="EmptyTitle" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,14,0,4"/>
+                    <TextBlock x:Name="EmptyNote" Style="{StaticResource Caption}" FontSize="13" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="315"/>
+                </StackPanel>
+            </Grid>
+            <GridSplitter Grid.Row="4" ResizeBehavior="PreviousAndNext" ResizeDirection="Rows" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Background="#24262C"/>
+            <DockPanel Grid.Row="5">
+                <DockPanel DockPanel.Dock="Top" Margin="12,4" Height="32">
+                    <Button x:Name="Scope" Style="{StaticResource Flat}" Click="ToggleSearch" FontSize="12" Content="Current folder" ToolTip="Switch between current folder and whole index"/>
+                    <Button DockPanel.Dock="Right" x:Name="Filters" Background="{StaticResource Surface}" FontSize="12" Padding="10,4" Margin="5,2,0,2" Click="FilterClick" Content="Filters  ▾"/>
+                    <TextBlock Style="{StaticResource Glyph}" FontSize="13" Margin="9,0,7,0" Foreground="{StaticResource Muted}" Text="&#xE721;"/>
+                    <Grid><TextBlock x:Name="Placeholder" Text="Search this folder" VerticalAlignment="Center" Foreground="#9499A5" FontSize="12" IsHitTestVisible="False" TextTrimming="CharacterEllipsis"/>
+                    <TextBox x:Name="Query" Foreground="White" CaretBrush="White" Background="Transparent" BorderThickness="0" VerticalContentAlignment="Center" TextChanged="OnQuery"/></Grid>
+                </DockPanel>
+                <DockPanel DockPanel.Dock="Bottom" Margin="17,3,12,3">
+                    <StackPanel DockPanel.Dock="Right" x:Name="Paging" Orientation="Horizontal" Visibility="Collapsed">
+                        <Button x:Name="PrevPage" Style="{StaticResource Flat}" Click="PageClick" Padding="8,2" Content="‹  Previous"/>
+                        <Button x:Name="NextPage" Style="{StaticResource Flat}" Click="PageClick" Padding="8,2" Content="Next  ›"/>
+                    </StackPanel>
+                    <TextBlock x:Name="Footer" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,2"/>
+                </DockPanel>
+                <Grid>
+                <DataGrid x:Name="GridList" IsReadOnly="True" AutoGenerateColumns="False" SelectionMode="Single" HeadersVisibility="Column" GridLinesVisibility="None" BorderThickness="0" Background="#17181C" AlternationCount="2" HorizontalScrollBarVisibility="Disabled" EnableRowVirtualization="True" CanUserReorderColumns="False" CanUserResizeRows="False" SelectionChanged="ListSelection" MouseDoubleClick="OpenSelected" PreviewKeyDown="ListKey">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="Name" Width="*" SortMemberPath="Item.Name" MinWidth="110"><DataGridTemplateColumn.CellTemplate><DataTemplate>
+                            <DockPanel ToolTip="{Binding Item.Path}"><TextBlock Style="{StaticResource Glyph}" FontSize="14" Text="{Binding Glyph}" Foreground="{Binding Color}" Margin="0,0,8,0"/><TextBlock Text="{Binding Item.Name}" TextTrimming="CharacterEllipsis"/></DockPanel>
+                        </DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Size" Binding="{Binding Size}" SortMemberPath="Item.Bytes" Width="106"/>
+                        <DataGridTextColumn Header="Kind" Binding="{Binding Kind}" Width="99"/>
+                        <DataGridTextColumn Header="Files" Binding="{Binding Files}" SortMemberPath="Item.Files" Width="83"/>
+                        <DataGridTextColumn Header="Last modified" Binding="{Binding Modified}" SortMemberPath="Item.ModifiedUtc" Width="158"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+                <StackPanel x:Name="BeforeScan" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,25,0,0">
+                    <TextBlock Text="No scan saved for this location" FontSize="15" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                    <TextBlock Text="Choose a scan option in the inspector or open a folder." Style="{StaticResource Caption}" Margin="0,5,0,11"/>
+                    <Button HorizontalAlignment="Center" Content="Choose folder…" Click="ChooseFolder" IsEnabled="{Binding IsEnabled,ElementName=Choose}"/>
+                </StackPanel>
+                </Grid>
+            </DockPanel>
+        </Grid>
+        <Border Grid.Column="2" Background="{StaticResource Pane}" BorderBrush="{StaticResource Hair}" BorderThickness="1,0,0,0" ClipToBounds="True">
+            <DockPanel Margin="13,0,13,14">
+                <DockPanel DockPanel.Dock="Top" Height="55"><TextBlock x:Name="InspectorHeading" FontWeight="SemiBold" VerticalAlignment="Center" Margin="6,0" Text="Inspector"/></DockPanel>
+                <StackPanel DockPanel.Dock="Bottom" x:Name="Actions"/>
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel x:Name="Info"/></ScrollViewer>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>
