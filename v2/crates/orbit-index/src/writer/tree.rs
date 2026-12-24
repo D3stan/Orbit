@@ -1,4 +1,4 @@
-use super::{Connection, Entry, NODE_VALUES, ROOT, Result, check, put};
+use super::{Connection, NODE_VALUES, ROOT, Record, Result, check, ntfs, put};
 use anyhow::{Context, ensure};
 use rusqlite::{OptionalExtension, params};
 use std::{
@@ -48,6 +48,10 @@ impl Totals {
 struct Folder {
     // A child can be emitted before its parent. None denotes a placeholder.
     parent: Option<i64>,
+    sequence: u16,
+    // First known parent sequence from a child, even if the directory is
+    // emitted later or its own header sequence is unavailable.
+    referenced: u16,
     pending: usize,
     totals: Totals,
 }
@@ -58,16 +62,50 @@ pub(super) struct Tree(HashMap<i64, Folder>);
 const STORE: &str = "UPDATE nodes SET bytes=?1,disk=?2,latest=?3,files=?4 WHERE id=?5";
 
 impl Tree {
-    pub(super) fn record(&mut self, entry: &Entry) -> Result<()> {
+    pub(super) fn directory(&self, id: i64) -> Option<u16> {
+        let folder = self.0.get(&id)?;
+        folder.parent.map(|_| folder.sequence)
+    }
+
+    // Only valid before bottom_up: pending and files are still direct counts.
+    pub(super) fn children(&self, id: i64) -> usize {
+        self.0
+            .get(&id)
+            .map_or(0, |f| f.pending + f.totals.files as usize)
+    }
+
+    pub(super) fn record(&mut self, record: &impl Record) -> Result<()> {
+        let entry = record.entry();
+        let parent = self
+            .0
+            .entry(if entry.id == ROOT {
+                ROOT
+            } else {
+                entry.parent_id
+            })
+            .or_default();
+        if let Some(ntfs) = record.ntfs()
+            && entry.id != ROOT
+            && ntfs.parent_sequence != 0
+        {
+            ensure!(
+                parent.referenced == 0 || parent.referenced == ntfs.parent_sequence,
+                "Conflicting NTFS parent references"
+            );
+            parent.referenced = ntfs.parent_sequence;
+        }
         let target = if entry.is_directory {
             if entry.id != ROOT {
-                self.0.entry(entry.parent_id).or_default().pending += 1;
+                parent.pending += 1;
             }
             let folder = self.0.entry(entry.id).or_default();
             folder.parent = Some(if entry.id == ROOT { 0 } else { entry.parent_id });
+            if let Some(ntfs) = record.ntfs() {
+                folder.sequence = ntfs.sequence;
+            }
             folder
         } else {
-            self.0.entry(entry.parent_id).or_default()
+            parent
         };
         target.totals.add(Totals {
             bytes: entry.size,
@@ -119,7 +157,12 @@ impl Tree {
         Ok(order)
     }
 
-    pub(super) fn roll_up(mut self, db: &Connection, cancel: &AtomicBool) -> Result<Vec<i64>> {
+    pub(super) fn roll_up(
+        mut self,
+        db: &Connection,
+        cancel: &AtomicBool,
+        ntfs: bool,
+    ) -> Result<Vec<i64>> {
         ensure!(
             self.0.get(&ROOT).is_some_and(|f| f.parent == Some(0)),
             "Missing root directory"
@@ -131,12 +174,24 @@ impl Tree {
         // large database. Reuse the queue to visit SQLite pages in rowid order.
         order.sort_unstable();
         let mut store = db.prepare(STORE)?;
+        let mut directories = ntfs
+            .then(|| db.prepare("INSERT INTO ntfs_directories(id,sequence) VALUES(?1,?2)"))
+            .transpose()?;
         for id in order {
             check(cancel)?;
             let folder = &self.0[&id];
             if folder.parent.is_none() {
                 incomplete.push(id);
                 continue;
+            }
+            if let Some(directories) = &mut directories {
+                ensure!(
+                    folder.sequence == 0
+                        || folder.referenced == 0
+                        || folder.sequence == folder.referenced,
+                    "Conflicting NTFS directory references"
+                );
+                directories.execute((id, folder.sequence))?;
             }
             let t = folder.totals;
             store.execute(params![t.bytes, t.disk, t.latest, t.files, id])?;
@@ -154,15 +209,18 @@ pub(super) struct Affected {
 
 /// Stage all mutations before resolving parents. A child can move out of a
 /// deleted directory, or into a new parent later in the same journal batch.
-pub(super) fn apply(
+pub(super) fn apply<E: Record>(
     db: &Connection,
-    changed: &[Entry],
+    changed: &[E],
     deleted: &[i64],
     incomplete: Vec<i64>,
     cancel: &AtomicBool,
 ) -> Result<Affected> {
     if changed.is_empty() && deleted.is_empty() && incomplete.is_empty() {
         return Ok(Affected::default());
+    }
+    if E::NTFS {
+        ntfs::stage(db, changed.iter().filter_map(Record::ntfs), deleted, cancel)?;
     }
     let mut seeds: HashSet<i64> = incomplete.into_iter().collect();
     let mut moved = HashSet::new();
@@ -173,7 +231,7 @@ pub(super) fn apply(
     let mut remove = db.prepare("DELETE FROM nodes WHERE id=?1")?;
     let mut insert = db.prepare(&format!("INSERT OR REPLACE {NODE_VALUES}"))?;
     let deletes = deleted.iter().map(|&id| (id, None));
-    let changes = changed.iter().map(|e| (e.id, Some(e)));
+    let changes = changed.iter().map(Record::entry).map(|e| (e.id, Some(e)));
     for (id, current) in deletes.chain(changes) {
         check(cancel)?;
         ensure!(

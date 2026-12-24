@@ -1,6 +1,8 @@
 use super::*;
 use anyhow::bail;
 
+mod ntfs;
+
 const CURSOR: Cursor = Cursor {
     journal_id: u64::MAX,
     next_usn: 42,
