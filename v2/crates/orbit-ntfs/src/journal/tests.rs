@@ -447,7 +447,7 @@ fn handles_range_tracking_with_a_v3_close_after_v4_extents() {
 }
 
 #[test]
-fn follows_continuation_only_across_provable_page_padding() {
+fn follows_advancing_continuation_across_variable_length_page_padding() {
     let boundary = 1_i64 << 36;
     let end = boundary + 72;
     let mut data = state_data(0, 0, 2, 4);
@@ -459,14 +459,14 @@ fn follows_continuation_only_across_provable_page_padding() {
         .push_back((FSCTL_READ_USN_JOURNAL, page(boundary, &[])));
     volume.page(end, boundary, 42);
     volume.query(SERIAL, &data);
-    let ids = collect(&mut volume, cursor(boundary - 56), cursor(end), &RUNNING).unwrap();
+    let ids = collect(&mut volume, cursor(boundary - 64), cursor(end), &RUNNING).unwrap();
     assert_eq!(ids, [42]);
     assert_eq!(&volume.reads[1][..8], &boundary.to_le_bytes());
     assert!(volume.responses.is_empty());
 
-    // No progress, an unaligned cursor, stopping mid-page or enough room for
-    // even one V2 record cannot be accounted for by short page-end padding.
-    for (start, next) in [(0, 0), (7, 0), (48, 8), (64, 0), (4096, 0)] {
+    // No progress, an unaligned cursor, stopping mid-page or an entirely
+    // missing page cannot be accounted for by page-end padding.
+    for (start, next) in [(0, 0), (7, 0), (48, 8), (4096, 0)] {
         assert!(
             state()
                 .parse_page(

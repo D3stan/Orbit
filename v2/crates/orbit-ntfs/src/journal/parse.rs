@@ -95,12 +95,13 @@ impl State {
         let mut floor = start;
         let mut rest = &page[8..];
         if rest.is_empty() {
-            // Windows can return only the continuation. With every reason
-            // requested, accept only a page tail too short for any record.
+            // A variable-length record need not fit in the remaining page
+            // tail, even when its header would. Follow Windows' continuation
+            // only to the next boundary, never across a whole empty page.
             ensure!(
                 start % 8 == 0
                     && next % i64::from(USN_PAGE_SIZE) == 0
-                    && next - start < V2_HEADER as i64,
+                    && next - start < i64::from(USN_PAGE_SIZE),
                 "Unexplained gap in NTFS journal"
             );
         }
