@@ -1,4 +1,4 @@
-use super::{Access, Reply, blocking, locations};
+use super::{Access, Reply, blocking, locations, pairing};
 use anyhow::{Result, ensure};
 use orbit_core::Summary;
 use orbit_index::storage;
@@ -117,7 +117,7 @@ fn approve_ntfs(volume: &str, watch: bool) -> bool {
         .set_description(format!(
             "Allow the Orbit reader to index {volume} as administrator?\n\n\
              The local index will include names and sizes from protected folders. {duration}\n\n\
-             Windows will ask you to confirm the separate reader."
+             Windows will ask you to approve orbit-reader.exe. This preview is unsigned. Continue only if you trust this copy."
         ))
         .set_buttons(rfd::MessageButtons::OkCancel)
         .show()
@@ -150,9 +150,12 @@ pub async fn scan<R: tauri::Runtime>(
                     .any(|d| d.volume == volume && d.ntfs),
                 "Select a local NTFS drive."
             );
+            orbit_reader::require_unprivileged()?;
+            let verified = pairing::verify_reader()?;
+            let selected = Client::prepare(&volume)?;
             Some(guard.approved_session(
                 || approve_ntfs(&volume, watch),
-                |cancel| Client::start(&volume, cancel),
+                |cancel| selected.start(verified, cancel),
             )?)
         } else {
             None

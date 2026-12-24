@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod locations;
+mod pairing;
 mod scans;
 
 use anyhow::{Context, Result, ensure};
@@ -41,6 +42,8 @@ struct Locations {
     drives: Vec<locations::Drive>,
     folders: Vec<locations::Location>,
     scans: Vec<Summary>,
+    #[serde(rename = "readerError")]
+    reader_error: Option<String>,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -75,6 +78,7 @@ async fn locations<R: tauri::Runtime>(
             drives,
             folders,
             scans,
+            reader_error: pairing::verify_reader().err().map(|e| e.to_string()),
         })
     })
     .await
@@ -216,6 +220,14 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
 }
 
 fn main() {
+    if let Err(error) = orbit_reader::require_unprivileged() {
+        rfd::MessageDialog::new()
+            .set_title("Orbit v2")
+            .set_description(error.to_string())
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+        return;
+    }
     configure(tauri::Builder::default())
         .run(tauri::generate_context!())
         .expect("Unable to start Orbit");

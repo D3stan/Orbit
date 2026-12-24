@@ -82,14 +82,18 @@ fn runas(_: PathBuf, _: String) -> Result<OwnedHandle> {
     bail!("Elevation disabled in tests")
 }
 
-pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<(Pipe, VolumeGuid)> {
+pub(crate) fn launch(
+    drive: &str,
+    guid: &VolumeGuid,
+    verified: std::fs::File,
+    cancel: &AtomicBool,
+) -> Result<Pipe> {
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
     crate::require_unprivileged()?;
     let path = sibling(&std::env::current_exe()?)?;
     let letter = drive.as_bytes()[0];
-    // Pin the user's selection before the secure desktop can delay launch.
-    let guid = volume_guid(letter)?;
+    ensure!(&volume_guid(letter)? == guid, "The selected volume changed");
     if let Some(Component::Prefix(p)) = path.components().next()
         && let Prefix::Disk(disk) = p.kind()
     {
@@ -106,6 +110,7 @@ pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<(Pipe, VolumeGu
     std::thread::Builder::new()
         .name("orbit-uac".into())
         .spawn(move || {
+            let _reader_lock = verified;
             let _ = tx.send(runas(path, args));
         })?;
     let consent = Instant::now() + IO_TIMEOUT;
@@ -128,7 +133,7 @@ pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<(Pipe, VolumeGu
         "The reader does not match the selected drive or Orbit version"
     );
     check_cancel(cancel)?;
-    Ok((pipe, guid))
+    Ok(pipe)
 }
 
 #[cfg(test)]

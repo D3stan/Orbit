@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFinalPathNameByHandleW,
 };
 
-/// Hold the returned file through approval and Client::start to prevent writes
+/// Hold the returned file through approval and reader startup to prevent writes
 /// or deletion of the verified file while Windows requests consent.
 pub fn verify_reader() -> Result<File> {
     let expected = option_env!("ORBIT_READER_SHA256").context(

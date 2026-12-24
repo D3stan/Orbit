@@ -24,8 +24,7 @@ use windows_sys::Win32::{
         EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetTokenInformation,
         InitializeAcl, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSID,
         SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl,
-        SetSecurityDescriptorOwner, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
-        TokenUser,
+        SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
@@ -86,22 +85,6 @@ fn process_token() -> io::Result<OwnedHandle> {
         ))?;
         owned(handle)
     }
-}
-
-pub(crate) fn elevated() -> Result<bool> {
-    let token = process_token()?;
-    let mut info = TOKEN_ELEVATION::default();
-    let mut len = 0;
-    unsafe {
-        success(GetTokenInformation(
-            token.as_raw_handle(),
-            TokenElevation,
-            (&raw mut info).cast(),
-            size_of_val(&info) as u32,
-            &mut len,
-        ))?;
-    }
-    Ok(info.TokenIsElevated != 0)
 }
 
 fn with_user<T>(use_sid: impl FnOnce(PSID) -> Result<T>) -> Result<T> {

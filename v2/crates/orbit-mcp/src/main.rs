@@ -5,6 +5,7 @@ mod tools;
 use std::{env, io};
 
 fn main() -> anyhow::Result<()> {
+    orbit_core::require_unprivileged()?;
     let Some(access) = access::Shares::parse(env::args_os().skip(1))? else {
         eprintln!("{}", access::USAGE);
         return Ok(());

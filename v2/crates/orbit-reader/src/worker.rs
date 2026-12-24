@@ -57,7 +57,7 @@ fn arguments(
 
 pub fn run<T>(open: impl FnOnce(&str) -> Result<Metadata<T>>) -> Result<()> {
     let (nonce, pid, drive, guid) = arguments(std::env::args_os().skip(1))?;
-    ensure!(windows::elevated()?, "Reader requires elevation");
+    ensure!(orbit_core::elevated()?, "Reader requires elevation");
     let pipe = Pipe::connect(&nonce, pid)?;
     // Resolve the drive in the elevated context. Open by its verified GUID
     // exactly once, so even a transient reassignment cannot redirect a read.

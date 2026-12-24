@@ -19,15 +19,7 @@ use {
     windows::{Pipe, VolumeGuid},
 };
 
-/// Reject elevated callers before starting unprivileged Orbit operations.
-pub fn require_unprivileged() -> Result<()> {
-    #[cfg(windows)]
-    ensure!(
-        !windows::elevated()?,
-        "Run Orbit as a standard user. Only the NTFS reader needs elevation."
-    );
-    Ok(())
-}
+pub use orbit_core::require_unprivileged;
 
 /// The reader completed a journal request without a usable result. The same
 /// session can still be used for a full scan of the approved volume.
@@ -69,12 +61,20 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
 }
 
 #[cfg(windows)]
-impl Client {
-    pub fn start(drive: &str, cancel: &AtomicBool) -> Result<Self> {
+pub struct SelectedVolume {
+    drive: String,
+    guid: VolumeGuid,
+}
+
+#[cfg(windows)]
+impl SelectedVolume {
+    /// Consume the desktop's verified file so it stays locked even if the
+    /// client cancels before Windows finishes displaying its consent prompt.
+    pub fn start(self, verified: std::fs::File, cancel: &AtomicBool) -> Result<Client> {
         check_cancel(cancel)?;
-        let drive = protocol::drive(drive)?;
-        let (pipe, guid) = windows::launch(&drive, cancel)?;
-        let client = Self {
+        let Self { drive, guid } = self;
+        let pipe = windows::launch(&drive, &guid, verified.try_clone()?, cancel)?;
+        let client = Client {
             drive,
             pipe: Some(pipe),
             guid,
@@ -82,6 +82,16 @@ impl Client {
         };
         client.verify(cancel)?;
         Ok(client)
+    }
+}
+
+#[cfg(windows)]
+impl Client {
+    /// Bind the selection before the native confirmation dialog, without UAC.
+    pub fn prepare(drive: &str) -> Result<SelectedVolume> {
+        let drive = protocol::drive(drive)?;
+        let guid = windows::volume_guid(drive.as_bytes()[0])?;
+        Ok(SelectedVolume { drive, guid })
     }
 
     // Drive mappings can differ between logon sessions, and a reply can
@@ -203,10 +213,6 @@ impl Client {
 
 #[cfg(not(windows))]
 impl Client {
-    pub fn start(_: &str, cancel: &AtomicBool) -> Result<Self> {
-        check_cancel(cancel)?;
-        bail!("NTFS scans require Windows")
-    }
     pub fn capture_cancellable(&mut self, cancel: &AtomicBool) -> Result<Cursor> {
         check_cancel(cancel)?;
         bail!("NTFS scans require Windows")

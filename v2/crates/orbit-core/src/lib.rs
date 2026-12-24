@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 pub mod folder;
+mod privilege;
+#[cfg(windows)]
+pub use privilege::elevated;
+pub use privilege::require_unprivileged;
 
 pub const ROOT: i64 = 5;
 

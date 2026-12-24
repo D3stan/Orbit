@@ -119,6 +119,7 @@ fn search(path: &str, page: Page, mut filters: Search) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    orbit_core::require_unprivileged()?;
     match Command::parse() {
         Command::Scan { path } => {
             static CANCEL: AtomicBool = AtomicBool::new(false);

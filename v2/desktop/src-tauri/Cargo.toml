@@ -16,6 +16,7 @@ orbit-reader.workspace = true
 orbit-engine = { path = "../../crates/orbit-engine" }
 rusqlite.workspace = true
 serde.workspace = true
+sha2 = "0.10"
 rfd = "0.15"
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell_Common", "Win32_System_Com"] }
 

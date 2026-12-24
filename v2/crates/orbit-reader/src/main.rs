@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-#[cfg(all(windows, not(test)))]
+#[cfg(windows)]
 fn main() -> ExitCode {
     use orbit_ntfs::Session;
     use orbit_reader::worker::{Metadata, run};
@@ -22,7 +22,7 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 fn main() -> ExitCode {
     ExitCode::FAILURE
 }
