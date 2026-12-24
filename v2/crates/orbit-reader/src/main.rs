@@ -3,6 +3,15 @@
 use std::process::ExitCode;
 
 #[cfg(windows)]
+fn metadata_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<orbit_ntfs::mft::TreeChanged>() {
+        orbit_reader::TreeChanged.into()
+    } else {
+        error
+    }
+}
+
+#[cfg(windows)]
 fn journal_error(error: anyhow::Error) -> anyhow::Error {
     use orbit_ntfs::journal::Churn;
     use orbit_reader::JournalChurn;
@@ -27,8 +36,8 @@ fn main() -> ExitCode {
             changed: |device, from, to, cancel| {
                 device.changed(from, to, cancel).map_err(journal_error)
             },
-            read: Session::read,
-            read_many: Session::read_many,
+            read: |device, cancel, emit| device.read(cancel, emit).map_err(metadata_error),
+            read_many: |device, ids, cancel| device.read_many(ids, cancel).map_err(metadata_error),
         })
     }) {
         Ok(()) => ExitCode::SUCCESS,
@@ -57,4 +66,8 @@ fn only_known_replay_errors_become_churn() {
     }
     let invalid = journal_error(anyhow::anyhow!("NTFS directory slot reused"));
     assert!(!invalid.is::<JournalChurn>());
+    let io = std::io::Error::from_raw_os_error(5);
+    let fatal = metadata_error(anyhow::Error::new(io).context("Missing NTFS parent directory"));
+    assert!(!fatal.is::<orbit_reader::TreeChanged>());
+    assert!(fatal.is::<std::io::Error>());
 }
