@@ -1,0 +1,397 @@
+//! Private, little-endian protocol. Frames are length-prefixed; the length includes
+//! the opcode and excludes the prefix. Neither paths nor raw disk buffers are requests.
+
+use anyhow::{Context, Result, bail, ensure};
+use orbit_core::{Cursor, Entry};
+
+const VERSION: u8 = 2;
+const MAX_ID: i64 = 0x0000_ffff_ffff_ffff;
+const MAX_JOURNAL: i64 = 256 * 1024 * 1024;
+pub(crate) const MAX_IDS: usize = 100_000;
+pub(crate) const MAX_ENTRIES: usize = 512;
+const MAX_PAYLOAD: usize = 1 + MAX_IDS * 8;
+
+pub(crate) fn drive(value: &str) -> Result<String> {
+    ensure!(
+        matches!(value.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':']),
+        "Expected a single drive letter such as C:"
+    );
+    Ok(value.to_ascii_uppercase())
+}
+
+pub(crate) fn valid_interval(from: Cursor, to: Cursor) -> bool {
+    from.serial == to.serial
+        && from.journal_id == to.journal_id
+        && from.next_usn >= 0
+        && to.next_usn >= from.next_usn
+        && to.next_usn - from.next_usn <= MAX_JOURNAL
+}
+
+fn check_id(id: i64) -> Result<()> {
+    ensure!((0..=MAX_ID).contains(&id), "Invalid NTFS record number");
+    Ok(())
+}
+
+pub(crate) fn check_ids(ids: &[i64]) -> Result<()> {
+    ensure!(ids.len() <= MAX_IDS, "Too many NTFS record numbers");
+    ids.iter().copied().try_for_each(check_id)
+}
+
+fn check_entry(entry: &Entry) -> Result<()> {
+    check_id(entry.id)?;
+    check_id(entry.parent_id)?;
+    ensure!(
+        entry.size >= 0 && entry.allocated >= 0,
+        "Negative file size"
+    );
+    ensure!(
+        entry.name.len() <= 3 * 255 && entry.name.encode_utf16().count() <= 255,
+        "Oversized NTFS name"
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Packet {
+    Hello(u8),
+    Capture,
+    Changed(Cursor, Cursor),
+    Read,
+    ReadMany(Vec<i64>),
+    Checkpoint(Cursor),
+    Ids(Vec<i64>),
+    Entries(Vec<Entry>),
+    End,
+    JournalUnavailable,
+    Failure,
+}
+
+impl Packet {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = vec![0; 4];
+        match self {
+            Self::Hello(letter) => out.extend([1, VERSION, *letter]),
+            Self::Capture => out.push(2),
+            Self::Changed(from, to) => {
+                out.push(3);
+                put_cursor(&mut out, *from);
+                put_cursor(&mut out, *to);
+            }
+            Self::Read => out.push(4),
+            Self::ReadMany(ids) | Self::Ids(ids) => {
+                check_ids(ids)?;
+                out.push(if matches!(self, Self::ReadMany(_)) {
+                    5
+                } else {
+                    7
+                });
+                out.reserve(ids.len() * 8);
+                for id in ids {
+                    out.extend(id.to_le_bytes());
+                }
+            }
+            Self::Checkpoint(cursor) => {
+                out.push(6);
+                put_cursor(&mut out, *cursor);
+            }
+            Self::Entries(entries) => {
+                ensure!(
+                    (1..=MAX_ENTRIES).contains(&entries.len()),
+                    "Invalid batch size"
+                );
+                out.push(8);
+                out.reserve(entries.len() * 80);
+                for entry in entries {
+                    check_entry(entry)?;
+                    out.extend(entry.id.to_le_bytes());
+                    out.extend(entry.parent_id.to_le_bytes());
+                    out.extend(entry.size.to_le_bytes());
+                    out.extend(entry.allocated.to_le_bytes());
+                    out.extend(entry.modified_utc.to_le_bytes());
+                    out.push(u8::from(entry.is_directory) | (u8::from(entry.reparse) << 1));
+                    out.extend((entry.name.len() as u16).to_le_bytes());
+                    out.extend_from_slice(entry.name.as_bytes());
+                }
+            }
+            Self::End => out.push(9),
+            Self::JournalUnavailable => out.push(10),
+            Self::Failure => out.push(11),
+        }
+        let len = out.len() - 4;
+        ensure!(len <= MAX_PAYLOAD, "Oversized reader packet");
+        out[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        Ok(out)
+    }
+
+    pub(crate) fn receive(mut read_exact: impl FnMut(&mut [u8]) -> Result<()>) -> Result<Self> {
+        let mut prefix = [0; 4];
+        read_exact(&mut prefix)?;
+        let len = u32::from_le_bytes(prefix) as usize;
+        ensure!(
+            (1..=MAX_PAYLOAD).contains(&len),
+            "Invalid reader packet length"
+        );
+        let mut bytes = vec![0; len];
+        read_exact(&mut bytes)?;
+        Self::decode(&bytes)
+    }
+
+    fn decode(mut data: &[u8]) -> Result<Self> {
+        let [code] = take(&mut data)?;
+        let packet = match code {
+            1 => {
+                let [version, letter] = take(&mut data)?;
+                ensure!(
+                    version == VERSION && letter.is_ascii_uppercase(),
+                    "Incompatible reader"
+                );
+                Self::Hello(letter)
+            }
+            2 => Self::Capture,
+            3 => Self::Changed(cursor(&mut data)?, cursor(&mut data)?),
+            4 => Self::Read,
+            5 | 7 => {
+                ensure!(
+                    data.len().is_multiple_of(8) && data.len() / 8 <= MAX_IDS,
+                    "Invalid ID list"
+                );
+                let mut ids = Vec::with_capacity(data.len() / 8);
+                while !data.is_empty() {
+                    let id = i64::from_le_bytes(take(&mut data)?);
+                    check_id(id)?;
+                    ids.push(id);
+                }
+                if code == 5 {
+                    Self::ReadMany(ids)
+                } else {
+                    Self::Ids(ids)
+                }
+            }
+            6 => Self::Checkpoint(cursor(&mut data)?),
+            8 => {
+                ensure!(!data.is_empty(), "Empty NTFS entry batch");
+                let mut entries = Vec::with_capacity(MAX_ENTRIES);
+                while !data.is_empty() {
+                    ensure!(entries.len() < MAX_ENTRIES, "Oversized NTFS entry batch");
+                    let id = i64::from_le_bytes(take(&mut data)?);
+                    let parent_id = i64::from_le_bytes(take(&mut data)?);
+                    let size = i64::from_le_bytes(take(&mut data)?);
+                    let allocated = i64::from_le_bytes(take(&mut data)?);
+                    let modified_utc = i64::from_le_bytes(take(&mut data)?);
+                    let [flags] = take(&mut data)?;
+                    ensure!(flags <= 3, "Invalid NTFS entry flags");
+                    let length = u16::from_le_bytes(take(&mut data)?) as usize;
+                    ensure!(
+                        length <= 3 * 255 && length <= data.len(),
+                        "Invalid NTFS name length"
+                    );
+                    let (name, rest) = data.split_at(length);
+                    data = rest;
+                    let entry = Entry {
+                        id,
+                        parent_id,
+                        size,
+                        allocated,
+                        modified_utc,
+                        name: str::from_utf8(name)?.to_owned(),
+                        is_directory: flags & 1 != 0,
+                        reparse: flags & 2 != 0,
+                    };
+                    check_entry(&entry)?;
+                    entries.push(entry);
+                }
+                Self::Entries(entries)
+            }
+            9 => Self::End,
+            10 => Self::JournalUnavailable,
+            11 => Self::Failure,
+            _ => bail!("Unknown NTFS reader message"),
+        };
+        ensure!(data.is_empty(), "Unexpected data in NTFS reader packet");
+        Ok(packet)
+    }
+}
+
+fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
+    let (head, rest) = data
+        .split_first_chunk()
+        .context("Truncated NTFS reader packet")?;
+    *data = rest;
+    Ok(*head)
+}
+
+fn put_cursor(out: &mut Vec<u8>, cursor: Cursor) {
+    out.extend(cursor.journal_id.to_le_bytes());
+    out.extend(cursor.next_usn.to_le_bytes());
+    out.extend(cursor.serial.to_le_bytes());
+}
+
+fn cursor(data: &mut &[u8]) -> Result<Cursor> {
+    Ok(Cursor {
+        journal_id: u64::from_le_bytes(take(data)?),
+        next_usn: i64::from_le_bytes(take(data)?),
+        serial: u64::from_le_bytes(take(data)?),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn receive(mut bytes: &[u8]) -> Result<Packet> {
+        Packet::receive(|target| Ok(bytes.read_exact(target)?))
+    }
+
+    fn sample() -> Entry {
+        Entry {
+            id: MAX_ID,
+            parent_id: 5,
+            name: "ø日🌒".into(),
+            is_directory: false,
+            size: i64::MAX,
+            allocated: 4096,
+            modified_utc: -512,
+            reparse: true,
+        }
+    }
+
+    #[test]
+    fn only_bare_drive_letters_are_accepted() {
+        assert_eq!(drive("q:").unwrap(), "Q:");
+        for input in [
+            "",
+            "C",
+            "C:/",
+            "C:\\tmp",
+            "\\\\.\\C:",
+            "\\\\share",
+            "C:\0",
+            "Q: R:",
+            "1:",
+            "à:",
+        ] {
+            assert!(drive(input).is_err());
+        }
+    }
+
+    #[test]
+    fn journal_checks_identity_limits_and_overflow() {
+        let start = Cursor {
+            journal_id: 4,
+            next_usn: 0,
+            serial: 5,
+        };
+        assert!(valid_interval(
+            start,
+            Cursor {
+                next_usn: MAX_JOURNAL,
+                ..start
+            }
+        ));
+        for invalid in [
+            Cursor {
+                journal_id: 3,
+                ..start
+            },
+            Cursor {
+                next_usn: -1,
+                ..start
+            },
+            Cursor { serial: 9, ..start },
+            Cursor {
+                next_usn: MAX_JOURNAL + 1,
+                ..start
+            },
+        ] {
+            assert!(!valid_interval(start, invalid));
+        }
+        assert!(!valid_interval(
+            Cursor {
+                next_usn: i64::MIN,
+                ..start
+            },
+            Cursor {
+                next_usn: i64::MAX,
+                ..start
+            }
+        ));
+    }
+
+    #[test]
+    fn round_trip_and_reject_truncated_packets() {
+        let c = Cursor {
+            journal_id: u64::MAX,
+            next_usn: i64::MAX,
+            serial: u64::MAX - 1,
+        };
+        for packet in [
+            Packet::Hello(b'Z'),
+            Packet::Capture,
+            Packet::Changed(c, c),
+            Packet::Read,
+            Packet::ReadMany(vec![0, 5, MAX_ID]),
+            Packet::Checkpoint(c),
+            Packet::Ids(vec![]),
+            Packet::Entries(vec![sample(), sample()]),
+            Packet::End,
+            Packet::JournalUnavailable,
+            Packet::Failure,
+        ] {
+            let frame = packet.encode().unwrap();
+            assert_eq!(receive(&frame).unwrap(), packet);
+            for end in 0..frame.len() {
+                assert!(receive(&frame[..end]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn reject_malformed_data_and_bound_allocations() {
+        for len in [0, (MAX_PAYLOAD + 1) as u32, u32::MAX] {
+            let mut calls = 0;
+            assert!(
+                Packet::receive(|part| {
+                    calls += 1;
+                    part.copy_from_slice(&len.to_le_bytes());
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert_eq!(calls, 1);
+        }
+        for packet in [
+            &[0][..],
+            &[1, VERSION + 1, b'C'],
+            &[4, 4],
+            &[5, 3],
+            &[8],
+            &[8, 0],
+            &[6, 0],
+            &[9, 0],
+            &[255],
+        ] {
+            assert!(Packet::decode(packet).is_err());
+        }
+        for invalid in [-1, MAX_ID + 1] {
+            let mut frame = vec![5];
+            frame.extend(invalid.to_le_bytes());
+            assert!(Packet::decode(&frame).is_err());
+            assert!(Packet::ReadMany(vec![invalid]).encode().is_err());
+        }
+        let maximum = Packet::Ids(vec![MAX_ID; MAX_IDS]);
+        assert_eq!(receive(&maximum.encode().unwrap()).unwrap(), maximum);
+        assert!(Packet::Ids(vec![0; MAX_IDS + 1]).encode().is_err());
+        assert!(
+            Packet::Entries(vec![sample(); MAX_ENTRIES + 1])
+                .encode()
+                .is_err()
+        );
+        let mut entry = sample();
+        entry.name = "🌒".repeat(128);
+        assert!(Packet::Entries(vec![entry]).encode().is_err());
+        let mut frame = Packet::Entries(vec![sample()]).encode().unwrap();
+        *frame.last_mut().unwrap() = 255;
+        assert!(receive(&frame).is_err());
+    }
+}

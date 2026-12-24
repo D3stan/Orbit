@@ -1,0 +1,168 @@
+//! A session with the dedicated read-only Windows metadata helper. Only `start`
+//! requests UAC consent. Dropping a session closes its sole pipe connection.
+
+use anyhow::{Result, bail, ensure};
+use orbit_core::{Cursor, Entry};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(any(windows, test))]
+mod protocol;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod worker;
+
+#[cfg(windows)]
+use {protocol::Packet, windows::Pipe};
+
+/// The caller owns one session per drive, with at most one operation in flight.
+pub struct Client {
+    #[cfg(windows)]
+    pipe: Option<Pipe>,
+    drive: String,
+}
+
+impl Client {
+    pub fn drive(&self) -> &str {
+        &self.drive
+    }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Acquire), "NTFS scan cancelled");
+    Ok(())
+}
+
+#[cfg(windows)]
+impl Client {
+    pub fn start(drive: &str, cancel: &AtomicBool) -> Result<Self> {
+        check_cancel(cancel)?;
+        let drive = protocol::drive(drive)?;
+        let pipe = windows::launch(&drive, cancel)?;
+        Ok(Self {
+            drive,
+            pipe: Some(pipe),
+        })
+    }
+
+    // Take ownership until the *whole* response has been consumed. An emitter
+    // error, panic, timeout or protocol failure must drop the connection. Only a
+    // complete journal failure response permits fallback on the same session.
+    fn request<T>(
+        &mut self,
+        command: Packet,
+        cancel: &AtomicBool,
+        consume: impl FnOnce(&Pipe, Packet) -> Result<T>,
+    ) -> Result<T> {
+        let Some(pipe) = self.pipe.take() else {
+            bail!("NTFS reader session closed")
+        };
+        check_cancel(cancel)?;
+        pipe.send(&command, cancel)?;
+        let response = pipe.response(cancel)?;
+        check_cancel(cancel)?;
+        if response == Packet::JournalUnavailable
+            && matches!(command, Packet::Capture | Packet::Changed(..))
+        {
+            self.pipe = Some(pipe);
+            bail!("NTFS journal unavailable, replaced, or outside the supported interval");
+        }
+        if response == Packet::Failure {
+            bail!("The elevated reader could not read NTFS metadata");
+        }
+        let result = consume(&pipe, response)?;
+        check_cancel(cancel)?;
+        self.pipe = Some(pipe);
+        Ok(result)
+    }
+
+    pub fn capture(&mut self) -> Result<Cursor> {
+        self.request(Packet::Capture, &AtomicBool::new(false), |_, response| {
+            let Packet::Checkpoint(cursor) = response else {
+                bail!("Expected NTFS checkpoint")
+            };
+            ensure!(cursor.next_usn >= 0, "Invalid NTFS checkpoint");
+            Ok(cursor)
+        })
+    }
+
+    pub fn changed(&mut self, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
+        ensure!(
+            protocol::valid_interval(from, to),
+            "Invalid or oversized NTFS journal interval"
+        );
+        self.request(Packet::Changed(from, to), cancel, |_, response| {
+            let Packet::Ids(ids) = response else {
+                bail!("Expected NTFS record numbers")
+            };
+            Ok(ids)
+        })
+    }
+
+    pub fn read(
+        &mut self,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
+        self.entries(Packet::Read, cancel, emit)
+    }
+
+    pub fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>> {
+        check_cancel(cancel)?;
+        protocol::check_ids(ids)?;
+        let mut entries = Vec::with_capacity(ids.len());
+        self.entries(Packet::ReadMany(ids.to_vec()), cancel, &mut |entry| {
+            ensure!(entries.len() < ids.len(), "Too many NTFS records returned");
+            entries.push(entry);
+            Ok(())
+        })?;
+        Ok(entries)
+    }
+
+    fn entries(
+        &mut self,
+        command: Packet,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
+        self.request(command, cancel, |pipe, mut response| {
+            loop {
+                match response {
+                    Packet::End => return Ok(()),
+                    Packet::Entries(entries) => {
+                        for entry in entries {
+                            check_cancel(cancel)?;
+                            emit(entry)?;
+                        }
+                    }
+                    Packet::Failure => {
+                        bail!("The elevated reader could not finish reading NTFS metadata")
+                    }
+                    _ => bail!("Unexpected NTFS reader response"),
+                }
+                response = pipe.response(cancel)?;
+            }
+        })
+    }
+}
+
+#[cfg(not(windows))]
+impl Client {
+    pub fn start(_: &str, cancel: &AtomicBool) -> Result<Self> {
+        check_cancel(cancel)?;
+        bail!("NTFS scans require Windows")
+    }
+    pub fn capture(&mut self) -> Result<Cursor> {
+        bail!("NTFS scans require Windows")
+    }
+    pub fn changed(&mut self, _: Cursor, _: Cursor, _: &AtomicBool) -> Result<Vec<i64>> {
+        bail!("NTFS scans require Windows")
+    }
+    pub fn read(&mut self, _: &AtomicBool, _: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
+        bail!("NTFS scans require Windows")
+    }
+    pub fn read_many(&mut self, _: &[i64], _: &AtomicBool) -> Result<Vec<Entry>> {
+        bail!("NTFS scans require Windows")
+    }
+}
