@@ -102,9 +102,9 @@ pub fn scan(
         scan_ntfs(&mut db, &volume, reader, force, cancel, progress)?;
     } else {
         progress("Scanning folders", 0);
-        writer::replace(&mut db, &volume, None, cancel, |emit| {
+        writer::replace_standard(&mut db, &volume, cancel, |emit| {
             let mut count = 0;
-            let skipped = folder::scan(Path::new(&path), cancel, &mut |entry| {
+            let scan = folder::scan_with_serial(Path::new(&path), cancel, &mut |entry| {
                 emit(entry)?;
                 count += 1;
                 if count % 16_384 == 0 {
@@ -113,7 +113,7 @@ pub fn scan(
                 Ok(())
             })?;
             progress("Building index", count);
-            Ok(skipped)
+            Ok(scan)
         })?;
     }
     catalog::summary(&db)

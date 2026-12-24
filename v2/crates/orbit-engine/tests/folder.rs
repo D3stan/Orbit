@@ -48,6 +48,15 @@ fn scan(volume: &str) -> Result<Summary> {
     assert_eq!(summary.volume, volume);
     assert!(!summary.journal);
     assert_eq!(summary.skipped, 0);
+    let serial: String = storage::open(volume, false)?.query_row(
+        "SELECT serial FROM meta WHERE journal IS NULL AND usn IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    serial
+        .strip_prefix("standard:")
+        .context("Expected standard volume identity")?
+        .parse::<u32>()?;
     Ok(summary)
 }
 
