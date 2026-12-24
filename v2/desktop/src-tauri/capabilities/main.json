@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Receive local scan notifications in the primary view.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Orbit v2",
+  "version": "0.2.0",
+  "identifier": "app.orbit.disk.v2",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {"label":"main", "title":"Orbit v2", "width":1420, "height":900, "minWidth":940, "minHeight":620, "center":true, "theme":"Dark", "backgroundColor":"#191a1e"}
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "capabilities": ["main"]
+    }
+  },
+  "bundle": {"active":false, "icon":["icons/icon.ico"]}
+}
