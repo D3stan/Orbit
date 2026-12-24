@@ -1,0 +1,15 @@
+[package]
+name = "orbit-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+orbit-core.workspace = true
+orbit-index.workspace = true
+orbit-reader.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
