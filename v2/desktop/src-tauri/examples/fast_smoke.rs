@@ -1,0 +1,92 @@
+//! Manual, interactive Windows validation only. Never included in the portable package.
+//! Build alongside the release reader with its SHA-256 set, then copy the example
+//! beside that reader. The parent owns the disposable store until the child exits.
+#![cfg(windows)]
+
+#[path = "../src/pairing.rs"]
+mod pairing;
+
+use anyhow::{Context, Result, ensure};
+use orbit_index::storage;
+use orbit_reader::Client;
+use std::{env, path::Path, process::Command, sync::atomic::AtomicBool, time::Instant};
+
+fn main() -> Result<()> {
+    orbit_reader::require_unprivileged()?;
+    let mut args = env::args_os().skip(1);
+    match (
+        args.next().as_deref().and_then(|a| a.to_str()),
+        args.next(),
+        args.next(),
+    ) {
+        (Some("--test-c-drive"), None, None) => {
+            let sandbox = tempfile::Builder::new()
+                .prefix("orbit-fast-test-")
+                .tempdir_in(env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)?;
+            let status = Command::new(env::current_exe()?)
+                .arg("--private-child")
+                .arg(sandbox.path())
+                .env_remove("ORBIT_V2_INDEX_DIR")
+                .env("LOCALAPPDATA", sandbox.path())
+                .status();
+            sandbox
+                .close()
+                .context("Could not remove the disposable index")?;
+            println!("Removed the disposable index.");
+            ensure!(status?.success(), "Fast test did not complete");
+            Ok(())
+        }
+        (Some("--private-child"), Some(dir), None) => scan(Path::new(&dir)),
+        _ => anyhow::bail!("Manual use: fast_smoke.exe --test-c-drive"),
+    }
+}
+
+fn scan(dir: &Path) -> Result<()> {
+    let volume = "C:";
+    ensure!(
+        storage::location()? == dir.join("Orbit/v2/Indexes") && !dir.join("Orbit").try_exists()?,
+        "Expected a new isolated index"
+    );
+    let verified = pairing::verify_reader()?;
+    let selected = Client::prepare(volume)?;
+    storage::prepare_private_index(volume)?;
+    let consent = rfd::MessageDialog::new()
+        .set_title("Orbit · Diagnostic Fast scan")
+        .set_description("Allow one read-only Fast scan of C: for testing?\n\nOrbit will temporarily index names and sizes, including protected folders. It will report only progress, counts and errors, then remove the test index. No monitoring or MCP sharing.\n\nWindows will ask you to approve orbit-reader.exe. This preview is unsigned. Continue only if you trust this build.")
+        .set_buttons(rfd::MessageButtons::OkCancel).show();
+    ensure!(consent == rfd::MessageDialogResult::Ok, "Test cancelled");
+    let cancel = AtomicBool::new(false);
+    let mut client = selected.start(verified, &cancel)?;
+    let start = Instant::now();
+    let mut progress = |stage: &str, count: u64| {
+        if stage != "Reading NTFS metadata" || count.is_multiple_of(262_144) {
+            println!("{:6.1}s {stage}: {count}", start.elapsed().as_secs_f32());
+        }
+    };
+    let summary = orbit_engine::scan(
+        volume,
+        true,
+        false,
+        &cancel,
+        &mut progress,
+        Some(&mut client),
+    )?;
+    drop(client);
+    println!(
+        "{:6.1}s Files: {}, skipped: {}",
+        start.elapsed().as_secs_f32(),
+        summary.files,
+        summary.skipped
+    );
+    let db = storage::open(volume, false)?;
+    ensure!(
+        summary.journal && orbit_index::writer::checkpoint(&db)?.is_some(),
+        "Missing reconciled checkpoint"
+    );
+    ensure!(
+        orbit_index::catalog::summary(&db)? == summary,
+        "Saved totals do not match"
+    );
+    println!("Reopened the completed index and verified the journal checkpoint.");
+    Ok(())
+}
