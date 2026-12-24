@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  Activity, ArrowUp, ChartPie, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Columns2,
+  Activity, ArrowUp, BookOpen, ChartPie, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Columns2,
   FolderOpen, FolderPlus, LayoutDashboard, LoaderCircle, PanelLeft, PanelRight, RefreshCw,
-  ShieldAlert, Square, X,
+  Settings as Gear, ShieldAlert, Square, X,
 } from 'lucide-react';
-import { api, type Item, type MapMode } from './api';
+import { api, type Item } from './api';
 import DiskMap from './DiskMap';
 import Compare from './Compare';
 import Contents from './Contents';
 import Inspector, { ScanButtons, ScanInfo, ScanPanel } from './Inspector';
 import Overview from './Overview';
+import Settings, { useDisplay } from './Settings';
 import Sidebar, { Review, type Saved } from './Sidebar';
 import { absolute, bytes, date, Dialog, isDrive, message, number, ROOT, title } from './presentation';
 import { useCatalog, type ScanRequest } from './useCatalog';
@@ -72,15 +73,18 @@ function useNarrow(width: number) {
 export default function App() {
   const { catalog, loading, notice, setNotice, active, refresh, start, stop } = useCatalog();
   const [history, setHistory] = useState<{ places: Place[]; index: number }>({ places: [], index: -1 });
-  const [mode, setMode] = useState<MapMode>('sunburst');
-  const [split, setSplit] = useState(56);
+  const display = useDisplay();
+  const { mode, setMode, layout, update } = display;
   const [review, setReview] = useState<Saved[]>([]);
-  const [modal, setModal] = useState<'review' | 'compare' | 'options' | ScanRequest>();
+  const [modal, setModal] = useState<'review' | 'compare' | 'options' | 'settings' | 'guide' | ScanRequest>();
   const [picking, setPicking] = useState(false);
   const narrow = useNarrow(880);
   const compact = useNarrow(690);
-  const [left, setLeft] = useState(!narrow);
-  const [right, setRight] = useState(!compact);
+  // Temporary drawers on small windows should never overwrite the desktop layout.
+  const [drawer, setDrawer] = useState<'left' | 'right'>();
+  const left = narrow ? drawer === 'left' : layout.left;
+  const right = compact ? drawer === 'right' : layout.right;
+  const setRight = (open: boolean) => compact ? setDrawer(open ? 'right' : undefined) : update({ right: open });
   const current = history.places[history.index];
   const volume = current?.volume ?? '';
   const summary = catalog.scans.find(scan => scan.volume === volume);
@@ -93,8 +97,7 @@ export default function App() {
   const saved = review.find(entry => entry.item.path === selected?.path);
   const canGoUp = !!root && root.id !== ROOT && root.parentId !== '0';
 
-  useEffect(() => { setLeft(!narrow); }, [narrow]);
-  useEffect(() => { setRight(!compact); }, [compact]);
+  useEffect(() => { setDrawer(undefined); }, [narrow, compact]);
   useEffect(() => {
     if (current || loading) return;
     const latest = [...catalog.scans].sort((a, b) => b.scanned - a.scanned)[0];
@@ -102,10 +105,7 @@ export default function App() {
     if (initial) setHistory({ places: [{ volume: initial, id: ROOT }], index: 0 });
   }, [catalog, loading, current]);
 
-  function hideDrawers() {
-    if (narrow) setLeft(false);
-    if (compact) setRight(false);
-  }
+  function hideDrawers() { setDrawer(undefined); }
   function navigate(target: Place) {
     hideDrawers();
     setNotice('');
@@ -171,6 +171,7 @@ export default function App() {
       if (e.altKey && e.key === 'ArrowLeft') move(-1);
       else if (e.altKey && e.key === 'ArrowRight') move(1);
       else if (e.altKey && e.key === 'ArrowUp') up();
+      else if (e.ctrlKey && e.key === ',') setModal('settings');
       else if (e.ctrlKey && e.key.toLowerCase() === 'o') void pick();
       else if (e.key === 'F5') rescan();
       else if (e.key === 'Escape' && (narrow || compact)) hideDrawers();
@@ -194,7 +195,7 @@ export default function App() {
     {left && <Sidebar catalog={catalog} volume={volume} onChoose={choose} count={review.length}
       onReview={() => setModal('review')} onRefresh={() => void refresh()} />}
     <header className="toolbar">
-      <button className="icon-button" title="Toggle locations" aria-pressed={left} onClick={() => { setLeft(!left); if (compact) setRight(false); }}><PanelLeft /></button>
+      <button className="icon-button" title="Toggle locations" aria-pressed={left} onClick={() => narrow ? setDrawer(left ? undefined : 'left') : update({ left: !left })}><PanelLeft /></button>
       <div className="tool-group">
         <button title="Back (Alt+Left)" disabled={history.index <= 0} onClick={() => move(-1)}><ChevronLeft /></button>
         <button title="Forward (Alt+Right)" disabled={history.index >= history.places.length - 1} onClick={() => move(1)}><ChevronRight /></button>
@@ -212,13 +213,20 @@ export default function App() {
         <button title="Sunburst" aria-label="Sunburst" disabled={!summary} aria-pressed={mode === 'sunburst'} onClick={() => setMode('sunburst')}><ChartPie /></button>
         <button title="Treemap" aria-label="Treemap" disabled={!summary} aria-pressed={mode === 'treemap'} onClick={() => setMode('treemap')}><LayoutDashboard /></button>
       </div>
-      <button className="icon-button" title="Toggle inspector" aria-pressed={right} onClick={() => { setRight(!right); if (narrow) setLeft(false); }}><PanelRight /></button>
+      <button className="icon-button" title="Toggle inspector" aria-pressed={right} onClick={() => setRight(!right)}><PanelRight /></button>
+      <button className="icon-button" title="Settings (Ctrl+,)" aria-label="Settings" aria-keyshortcuts="Control+,"
+        aria-haspopup="dialog" onClick={() => setModal('settings')}><Gear /></button>
     </header>
     <main>
       <header className="location-heading">
-        <div className="location-title">
-          <h1 className="truncate" title={root?.path ?? volume}>{root && root.id !== ROOT ? root.name : label || 'Storage overview'}</h1>
-          <p className="truncate" title={root?.path ?? volume}>{root?.path ?? absolute(volume)}</p>
+        <div className="location-info">
+          <div className="location-title">
+            <h1 className="truncate" title={root?.path ?? volume}>{root && root.id !== ROOT ? root.name : label || 'Storage overview'}</h1>
+            <p className="truncate" title={root?.path ?? volume}>{root?.path ?? absolute(volume)}</p>
+          </div>
+          {!loading && !summary && <button className="setup-link" aria-haspopup="dialog" onClick={() => setModal('guide')}>
+            <BookOpen size={15} />Get started
+          </button>}
         </div>
         {summary ? <>
           <div className="updated"><span>{summary.journal && 'NTFS journal  ·  '}Last updated</span>{date(summary.scanned)}</div>
@@ -248,7 +256,7 @@ export default function App() {
       {error ? <div className="center-message"><CircleAlert /><p>{error}</p><button className="action" onClick={retry}>Retry</button>
         <button className="action" onClick={() => choose(volume)}>Open scan root</button></div> :
         loading || (summary && !folder) ? <div className="center-message"><LoaderCircle className="spinner" />{summary ? 'Reading index…' : 'Loading locations…'}</div> :
-        summary && folder ? <Split percent={split} setPercent={setSplit} map={folder.root.bytes > 0 && folder.items.length ?
+        summary && folder ? <Split percent={layout.split} setPercent={split => update({ split })} map={folder.root.bytes > 0 && folder.items.length ?
           <DiskMap root={folder.root} items={folder.items} mode={mode} selectedId={selected?.id} onSelect={select} onOpen={open} onUp={up} /> :
           <div className="center-message"><FolderOpen /><h2>No measured data</h2><p>This folder is empty or its contents could not be read.</p></div>}>
           <Contents key={`${volume}|${folder.root.id}`} summary={summary} parent={folder.root.id} colors={folder.colors}
@@ -260,6 +268,7 @@ export default function App() {
         onSave={() => saved ? remove(saved) : setReview(old => [...old, { item: selected, volume }])} onOpen={open} onError={setNotice} /> :
         !summary ? <ScanPanel {...options} /> : <div className="center-message">{error ? 'Inspector unavailable' : 'Reading details…'}</div>}
     </aside>}
+    {(modal === 'settings' || modal === 'guide') && <Settings guide={modal === 'guide'} display={display} scans={catalog.scans} onClose={close} />}
     {modal === 'compare' && <Compare volume={volume} onClose={close} />}
     {modal === 'review' && <Review entries={review} onClose={close} onOpen={inspect} onRemove={remove} />}
     {modal === 'options' && <Dialog title={`Scan ${label}`} onClose={close}>

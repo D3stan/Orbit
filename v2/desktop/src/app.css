@@ -154,6 +154,10 @@ svg.lucide { flex: none; vertical-align: middle; }
   padding: 7px 20px 14px;
   border-bottom: 1px solid var(--line);
 }
+.location-info { display: flex; gap: 12px; align-items: center; }
+.location-title { min-width: 0; }
+.setup-link { flex: none; display: flex; align-items: center; gap: 6px; color: #8abfff; background: #4d96ff12; border-radius: 7px; padding: 6px 9px; font-size: 12px; }
+.setup-link:hover { background: #4d96ff26; }
 .location-title h1 { font-size: 19px; letter-spacing: -.35px; line-height: 25px; }
 .location-title p, .updated span, .stats dt { color: var(--muted); font-size: 11px; }
 .location-title p { font-size: 12px; margin-top: 2px; user-select: text; }
@@ -405,10 +409,15 @@ svg.lucide { flex: none; vertical-align: middle; }
   .toolbar { gap: 5px; padding-inline: 8px; }
   .tool-group button { width: 30px; }
 }
-@media (max-width: 425px) {
+@media (max-width: 440px) {
   .tool-group button { width: 25px; }
   .toolbar { gap: 3px; padding-inline: 4px; }
   .toolbar > .icon-button { width: 28px; }
+}
+@media (max-width: 365px) {
+  .toolbar > .icon-button, .toolbar .tool-group button { width: 23px; }
+  .toolbar .tool-group .scan-menu { width: 16px; }
+  .toolbar { gap: 2px; padding-inline: 2px; }
 }
 @media (max-height: 670px) {
   .orbit-shell { --bar: 45px; }
