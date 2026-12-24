@@ -19,8 +19,7 @@ fn sandbox() -> TempDir {
 }
 
 fn fixture(dir: &Path, volume: &str) -> PathBuf {
-    let name = storage::file_for(volume).unwrap();
-    let path = dir.join(name.file_name().unwrap());
+    let path = dir.join(storage::file_name_for(volume).unwrap());
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
         "CREATE TABLE meta(root TEXT, scanned INTEGER, skipped INTEGER, journal TEXT, usn INTEGER, serial TEXT);
@@ -46,7 +45,7 @@ fn fixture(dir: &Path, volume: &str) -> PathBuf {
 fn run(dir: &Path, flags: &[&str], calls: &[(&str, Value)]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"))
         .args(flags)
-        .env("ORBIT_V2_INDEX_DIR", dir)
+        .env("ORBIT_STORE_DIR", dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

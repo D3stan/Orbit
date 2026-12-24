@@ -150,6 +150,7 @@ fn standard_first_store_supports_private_replacement() -> Result<()> {
                 "tests::standard_first_store_supports_private_replacement",
                 "--nocapture",
             ])
+            .env_remove("ORBIT_STORE_DIR")
             .env_remove("ORBIT_V2_INDEX_DIR")
             .env("LOCALAPPDATA", sandbox.path())
             .env(CHILD, sandbox.path())
@@ -157,11 +158,13 @@ fn standard_first_store_supports_private_replacement() -> Result<()> {
             .status()?;
         assert!(status.success());
         assert!(sandbox.path().join("Orbit/v2/Indexes").is_dir());
+        assert!(!sandbox.path().join("Orbit/Data").try_exists()?);
         return Ok(());
     }
     let sandbox = env::current_dir()?;
     assert_eq!(env::var_os(CHILD).as_deref(), Some(sandbox.as_os_str()));
-    let dir = sandbox.join("Orbit/v2/Indexes");
+    assert_eq!(storage::index_override()?, None);
+    let dir = sandbox.join("Orbit/Data/Indexes");
     assert_eq!(storage::location()?, dir);
     assert!(!dir.exists());
     let (lock, mut db) = open_for_scan(VOLUME, false)?;
@@ -169,9 +172,18 @@ fn standard_first_store_supports_private_replacement() -> Result<()> {
         emit(record(ROOT, 0).entry)?;
         Ok((0, 7))
     })?;
+    storage::prepare_private_index(VOLUME)?;
     assert!(open_for_scan(VOLUME, true).is_err());
     drop(db);
     drop(lock);
+    // Simulate an existing private installation, including its reusable scan lock.
+    fs::rename(sandbox.join("Orbit/Data"), sandbox.join("Orbit/v2"))?;
+    let dir = sandbox.join("Orbit/v2/Indexes");
+    assert_eq!(storage::location()?, dir);
+    assert_eq!(
+        catalog::summary(&storage::open(VOLUME, false)?)?.volume,
+        VOLUME
+    );
     let (lock, mut db) = open_for_scan(VOLUME, true)?;
     assert_eq!(
         db.pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))?,

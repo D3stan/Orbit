@@ -9,7 +9,7 @@ use orbit_index::{catalog, storage};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Scan local folders and query Orbit v2 indexes as JSON",
+    about = "Scan local folders and query Orbit indexes as JSON",
     after_help = "PATH is a local drive (C:) or an absolute folder. Use the same PATH for scans and queries.\nIDs in JSON are decimal strings. The root ID is 5.\n\nExamples:\n  orbit-cli scan \"C:\\My Files\"\n  orbit-cli browse \"C:\\My Files\" --limit 20\n  orbit-cli find \"C:\\My Files\" cache --folders-only"
 )]
 enum Command {
@@ -101,7 +101,7 @@ fn parse_path(path: &str) -> Result<String, String> {
 }
 
 fn index(path: &str) -> Result<rusqlite::Connection> {
-    storage::open(path, false).with_context(|| format!("Cannot open Orbit v2 index for {path}"))
+    storage::open(path, false).with_context(|| format!("Cannot open Orbit index for {path}"))
 }
 
 fn json(value: &impl serde::Serialize) -> Result<()> {

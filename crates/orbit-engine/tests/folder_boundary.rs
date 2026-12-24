@@ -20,7 +20,7 @@ fn junction_above_selected_root_preserves_the_last_snapshot() -> Result<()> {
             ])
             .current_dir(sandbox.path())
             .env(CHILD, "1")
-            .env("ORBIT_V2_INDEX_DIR", &index)
+            .env("ORBIT_STORE_DIR", &index)
             .status()?;
         assert!(status.success() && index.is_dir(), "child status: {status}");
         return Ok(());

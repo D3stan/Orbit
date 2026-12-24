@@ -20,7 +20,7 @@ fn isolated(name: &str, test: impl FnOnce(&Path, &str) -> Result<()>) -> Result<
             .args(["--exact", name, "--nocapture"])
             .current_dir(sandbox.path())
             .env(CHILD, name)
-            .env("ORBIT_V2_INDEX_DIR", &index)
+            .env("ORBIT_STORE_DIR", &index)
             .status()?;
         assert!(status.success(), "folder scan child exited with {status}");
         assert!(index.is_dir(), "child did not run the scan");

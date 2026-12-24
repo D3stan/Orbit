@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-const INDEX_DIR: &str = "ORBIT_V2_INDEX_DIR";
+const STORE_DIR: &str = "ORBIT_STORE_DIR";
 const SANDBOX: &str = "ORBIT_BENCH_SANDBOX";
 const MIB: f64 = 1_048_576.0;
 
@@ -43,7 +43,7 @@ fn run(count: usize) -> Result<ExitCode> {
     if let Some(sandbox) = env::var_os(SANDBOX) {
         let indexes = PathBuf::from(sandbox).join("indexes");
         ensure!(
-            indexes.is_absolute() && env::var_os(INDEX_DIR).as_deref() == Some(indexes.as_os_str()),
+            indexes.is_absolute() && env::var_os(STORE_DIR).as_deref() == Some(indexes.as_os_str()),
             "missing private index directory override"
         );
         // Refuse any pre-existing store before making even a read-only catalog call.
@@ -61,7 +61,8 @@ fn run(count: usize) -> Result<ExitCode> {
     let status = Command::new(env::current_exe()?)
         .arg(count.to_string())
         .env(SANDBOX, sandbox.path())
-        .env(INDEX_DIR, sandbox.path().join("indexes"))
+        .env(STORE_DIR, sandbox.path().join("indexes"))
+        .env_remove("ORBIT_V2_INDEX_DIR")
         .status()?;
     sandbox
         .close()
@@ -92,8 +93,7 @@ fn benchmark(count: usize, indexes: &Path) -> Result<()> {
         next_usn: 1000,
         serial: 456,
     };
-    // Match v1's non-pooled, per-operation connections. Include configuration,
-    // closing and any final WAL checkpoint in the time for each operation.
+    // Time each operation including connection setup, close and the final WAL checkpoint.
     let start = Instant::now();
     let mut db = storage::open(&volume, true)?;
     writer::replace(&mut db, &volume, Some(cursor), &cancel, |emit| {
