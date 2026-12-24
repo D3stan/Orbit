@@ -13,11 +13,12 @@ excluded. Filesystem caches are not flushed. Output is JSON in execution order.
 param(
     [ValidateRange(2, 20000)] [int] $Files = 10000,
     [ValidateRange(1, 10)] [int] $Iterations = 4,
-    [string] $RustPath = (Join-Path $PSScriptRoot '..\target\release\orbit-cli.exe')
+    [string] $RustPath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (!$RustPath) { $RustPath = Join-Path $PSScriptRoot '..\target\release\orbit-cli.exe' }
 $user = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this benchmark in a non-elevated PowerShell session.'
