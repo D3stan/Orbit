@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::connect;
+use crate::storage::{Access, connect};
 
 // The system temp directory itself can be shared. Exercise the entire
 // application-owned suffix under an isolated temporary root.
@@ -41,9 +41,15 @@ fn creates_only_default_suffix_and_accepts_real_sqlite_sidecars() -> Result<()> 
     in_sandbox(&dir, true)?;
     assert_eq!(fs::read_dir(&dir)?.count(), 0);
     let db = dir.join(format!("{}.sqlite", "b".repeat(64)));
-    let writer = connect(&db, true)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(db.with_extension("lock"))?;
+    lock.try_lock()?;
+    in_sandbox(&dir, false)?;
+    let writer = connect(&db, Access::Private)?;
     writer.execute_batch("CREATE TABLE t(x)")?;
-    fs::write(db.with_extension("lock"), [])?;
     assert!(db.with_extension("sqlite-wal").exists());
     assert!(db.with_extension("sqlite-shm").exists());
     in_sandbox(&dir, false)?;

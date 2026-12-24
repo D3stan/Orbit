@@ -59,31 +59,46 @@ pub fn location() -> Result<PathBuf> {
 /// and SYSTEM, including their ability to replace files or change permissions
 /// after validation. It cannot establish a file's previous permissions or contents.
 pub fn prepare_private_index(volume: &str) -> Result<()> {
-    ensure!(
-        normalize(volume)?.len() == 2,
-        "Fast scans require a drive root"
-    );
+    private_path(volume, true).map(drop)
+}
+
+fn private_path(volume: &str, create: bool) -> Result<PathBuf> {
+    let key = normalize(volume)?;
+    ensure!(key.len() == 2, "Fast scans require a drive root");
     #[cfg(windows)]
     {
         let (dir, default) = configured_location()?;
-        private::prepare(&dir, default)
-            .context("Fast scans require a dedicated private index directory on a fixed NTFS drive")
+        private::prepare(&dir, default && create).context(
+            "Fast scans require a dedicated private index directory on a fixed NTFS drive",
+        )?;
+        Ok(dir.join(database_name(&key)))
     }
     #[cfg(not(windows))]
-    anyhow::bail!("Fast scans require Windows")
+    {
+        let _ = create;
+        anyhow::bail!("Fast scans require Windows")
+    }
+}
+
+fn database_name(key: &str) -> String {
+    format!("{:x}.sqlite", Sha256::digest(key.as_bytes()))
 }
 
 pub fn file_for(volume: &str) -> Result<PathBuf> {
     let key = normalize(volume)?;
-    let name = format!("{:x}.sqlite", Sha256::digest(key.as_bytes()));
-    Ok(location()?.join(name))
+    Ok(location()?.join(database_name(&key)))
 }
 
-fn connect(path: &Path, writable: bool) -> Result<Connection> {
-    let flags = if writable {
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
+enum Access {
+    Query,
+    Standard,
+    Private,
+}
+
+fn connect(path: &Path, access: Access) -> Result<Connection> {
+    let flags = match access {
+        Access::Query => OpenFlags::SQLITE_OPEN_READ_ONLY,
+        _ => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
     };
     let db = Connection::open_with_flags(
         path,
@@ -91,9 +106,17 @@ fn connect(path: &Path, writable: bool) -> Result<Connection> {
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    db.execute_batch(if writable {
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=FILE; PRAGMA cache_size=-98304;"
-    } else { "PRAGMA query_only=ON; PRAGMA cache_size=-16384;" })?;
+    // Index creation and query sorts may spill metadata to the OS temp
+    // directory. Use a connection-local setting; queries can read either kind
+    // of index. The ordinary scanner retains its disk-backed sort budget.
+    db.execute_batch(match access {
+        Access::Standard => "PRAGMA temp_store=FILE;",
+        _ => "PRAGMA temp_store=MEMORY;",
+    })?;
+    db.execute_batch(match access {
+        Access::Query => "PRAGMA query_only=ON; PRAGMA cache_size=-16384;",
+        _ => "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-98304;",
+    })?;
     Ok(db)
 }
 
@@ -101,8 +124,17 @@ pub fn open(volume: &str, writable: bool) -> Result<Connection> {
     let path = file_for(volume)?;
     if writable {
         fs::create_dir_all(location()?)?;
+        connect(&path, Access::Standard)
+    } else {
+        connect(&path, Access::Query)
     }
-    connect(&path, writable)
+}
+
+/// Open the fast-scan writer after `prepare_private_index` and lock acquisition.
+/// Recheck the store, including the lock, without recreating missing directories.
+/// In-memory SQLite sorting can increase peak memory on large volumes.
+pub fn open_private(volume: &str) -> Result<Connection> {
+    connect(&private_path(volume, false)?, Access::Private)
 }
 
 pub fn roots() -> Result<Vec<String>> {
@@ -118,7 +150,7 @@ pub fn roots() -> Result<Vec<String>> {
         {
             continue;
         }
-        let Ok(db) = connect(&path, false) else {
+        let Ok(db) = connect(&path, Access::Query) else {
             continue;
         };
         if let Ok(root) = db.query_row("SELECT root FROM meta LIMIT 1", [], |r| {
@@ -162,13 +194,13 @@ mod tests {
     fn query_connections_cannot_mutate_or_create() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("metadata.sqlite");
-        assert!(connect(&path, false).is_err());
+        assert!(connect(&path, Access::Query).is_err());
         assert!(!path.exists());
-        let write = connect(&path, true).unwrap();
+        let write = connect(&path, Access::Standard).unwrap();
         write
             .execute_batch("CREATE TABLE t(id INTEGER); INSERT INTO t VALUES(1);")
             .unwrap();
-        let read = connect(&path, false).unwrap();
+        let read = connect(&path, Access::Query).unwrap();
         assert!(read.execute_batch("DELETE FROM t").is_err());
         write
             .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES(2);")
@@ -180,5 +212,21 @@ mod tests {
         assert_eq!(count(), 1);
         write.execute_batch("COMMIT").unwrap();
         assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn private_sorts_stay_in_memory_without_changing_standard_writer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("synthetic.sqlite");
+        for (access, expected) in [
+            (Access::Private, 2),
+            (Access::Query, 2),
+            (Access::Standard, 1),
+        ] {
+            let db = connect(&path, access)?;
+            let mode: i32 = db.pragma_query_value(None, "temp_store", |row| row.get(0))?;
+            assert_eq!(mode, expected);
+        }
+        Ok(())
     }
 }
