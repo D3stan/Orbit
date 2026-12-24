@@ -82,24 +82,22 @@ fn runas(_: PathBuf, _: String) -> Result<OwnedHandle> {
     bail!("Elevation disabled in tests")
 }
 
-pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<Pipe> {
+pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<(Pipe, VolumeGuid)> {
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
-    ensure!(
-        !elevated()?,
-        "Run Orbit as a standard user. Only the NTFS reader needs elevation."
-    );
+    crate::require_unprivileged()?;
     let path = sibling(&std::env::current_exe()?)?;
     let letter = drive.as_bytes()[0];
-    ensure_local(letter)?;
+    // Pin the user's selection before the secure desktop can delay launch.
+    let guid = volume_guid(letter)?;
     if let Some(Component::Prefix(p)) = path.components().next()
         && let Prefix::Disk(disk) = p.kind()
     {
-        ensure_local(disk)?;
+        volume::local_root(disk)?;
     }
     let nonce = nonce()?;
     let pipe = Pipe::create(&nonce)?;
-    let args = format!("{nonce} {} {drive}", std::process::id());
+    let args = format!("{nonce} {} {drive} {}", std::process::id(), guid.as_str());
     check_cancel(cancel)?;
 
     // ShellExecuteExW can block on the secure desktop. The shell thread never
@@ -130,7 +128,7 @@ pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<Pipe> {
         "The reader does not match the selected drive or Orbit version"
     );
     check_cancel(cancel)?;
-    Ok(pipe)
+    Ok((pipe, guid))
 }
 
 #[cfg(test)]

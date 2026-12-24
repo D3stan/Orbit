@@ -4,7 +4,7 @@
 use crate::{
     check_cancel,
     protocol::{self, MAX_ENTRIES, Packet},
-    windows::{self, IO_TIMEOUT, Pipe},
+    windows::{self, IO_TIMEOUT, Pipe, VolumeGuid},
 };
 use anyhow::{Context, Result, bail, ensure};
 use orbit_core::{Cursor, Entry};
@@ -29,7 +29,9 @@ pub struct Metadata {
     pub read_many: fn(&str, &[i64], &AtomicBool) -> Result<Vec<Entry>>,
 }
 
-fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(String, u32, String)> {
+fn arguments(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<(String, u32, String, VolumeGuid)> {
     let mut next = || {
         args.next()
             .and_then(|arg| arg.into_string().ok())
@@ -44,22 +46,33 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(String, u32, S
     );
     let pid = pid.parse::<u32>()?;
     let drive = protocol::drive(&next()?)?;
+    let guid = VolumeGuid::parse(&next()?)?;
     ensure!(
         pid != 0 && args.next().is_none(),
         "Invalid reader arguments"
     );
-    Ok((nonce, pid, drive))
+    Ok((nonce, pid, drive, guid))
 }
 
 pub fn run(metadata: Metadata) -> Result<()> {
-    let (nonce, pid, drive) = arguments(std::env::args_os().skip(1))?;
+    let (nonce, pid, drive, guid) = arguments(std::env::args_os().skip(1))?;
     ensure!(windows::elevated()?, "Reader requires elevation");
     let pipe = Pipe::connect(&nonce, pid)?;
-    windows::ensure_local(drive.as_bytes()[0])?;
-    serve(pipe, &drive, metadata)
+    serve(pipe, &drive, guid, metadata, windows::volume_guid)
 }
 
-fn serve(pipe: Pipe, drive: &str, metadata: Metadata) -> Result<()> {
+fn serve(
+    pipe: Pipe,
+    drive: &str,
+    guid: VolumeGuid,
+    metadata: Metadata,
+    resolve: impl Fn(u8) -> Result<VolumeGuid>,
+) -> Result<()> {
+    let letter = drive.as_bytes()[0];
+    let verify = || -> Result<()> {
+        ensure!(resolve(letter)? == guid, "The selected volume changed");
+        Ok(())
+    };
     let cancel = AtomicBool::new(false);
     let deadline = Mutex::new(Instant::now() + IO_TIMEOUT);
     std::thread::scope(|scope| {
@@ -80,11 +93,15 @@ fn serve(pipe: Pipe, drive: &str, metadata: Metadata) -> Result<()> {
         });
         let _stop_monitor_on_exit = done;
         let mut send = |packet| {
+            // Check the handshake, every streamed batch and the final result
+            // (including journal fallback) before releasing anything to Orbit.
+            verify()?;
             pipe.send(&packet, &cancel)?;
             *deadline.lock().unwrap() = Instant::now() + IO_TIMEOUT;
             Ok(())
         };
-        send(Packet::Hello(drive.as_bytes()[0]))?;
+        send(Packet::Hello(letter))?;
+        let mut serial = None;
         loop {
             let idle = Instant::now() + IDLE;
             *deadline.lock().unwrap() = idle;
@@ -94,7 +111,10 @@ fn serve(pipe: Pipe, drive: &str, metadata: Metadata) -> Result<()> {
             };
             *deadline.lock().unwrap() = Instant::now() + IO_TIMEOUT;
             check_cancel(&cancel)?;
-            dispatch(&metadata, drive, command, &cancel, &mut send)?;
+            // The NTFS providers reopen by letter. Never follow a reassignment
+            // between requests, even if the journal on the new drive is usable.
+            verify()?;
+            dispatch(&metadata, drive, &mut serial, command, &cancel, &mut send)?;
         }
     })
 }
@@ -102,21 +122,42 @@ fn serve(pipe: Pipe, drive: &str, metadata: Metadata) -> Result<()> {
 fn dispatch(
     metadata: &Metadata,
     drive: &str,
+    serial: &mut Option<u64>,
     command: Packet,
     cancel: &AtomicBool,
     send: &mut dyn FnMut(Packet) -> Result<()>,
 ) -> Result<()> {
     match command {
-        Packet::Capture => send(match (metadata.capture)(drive) {
-            Ok(cursor) if cursor.next_usn >= 0 => Packet::Checkpoint(cursor),
-            _ => Packet::JournalUnavailable,
-        }),
+        Packet::Capture => {
+            let Ok(cursor) = (metadata.capture)(drive) else {
+                return send(Packet::JournalUnavailable);
+            };
+            // A journal reset can be recovered on the same volume; a serial
+            // change must never be mistaken for permission to rebuild.
+            ensure!(
+                *serial.get_or_insert(cursor.serial) == cursor.serial,
+                "The NTFS volume serial changed"
+            );
+            send(if cursor.next_usn >= 0 {
+                Packet::Checkpoint(cursor)
+            } else {
+                Packet::JournalUnavailable
+            })
+        }
         Packet::Changed(from, to) => {
             if !protocol::valid_interval(from, to) {
                 return send(Packet::JournalUnavailable);
             }
+            ensure!(
+                serial.is_none_or(|known| known == from.serial),
+                "Unexpected NTFS volume serial"
+            );
             send(match (metadata.changed)(drive, from, to, cancel) {
-                Ok(ids) if protocol::check_ids(&ids).is_ok() => Packet::Ids(ids),
+                Ok(ids) if protocol::check_ids(&ids).is_ok() => {
+                    // The NTFS provider verified both cursors against the device.
+                    *serial = Some(from.serial);
+                    Packet::Ids(ids)
+                }
                 _ => Packet::JournalUnavailable,
             })
         }

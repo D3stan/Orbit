@@ -1,8 +1,12 @@
 use super::*;
-use crate::{Client, protocol::MAX_IDS, windows::test_pair};
+use crate::{Client, JournalUnavailable, protocol::MAX_IDS, windows::test_pair};
 use std::thread;
 
+mod volume;
+
 const DRIVE: &str = "Q:";
+const GUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+const OTHER_GUID: &str = "01234567-89ab-cdef-0123-456789abcdee";
 const CURSOR: Cursor = Cursor {
     journal_id: u64::MAX,
     next_usn: 1234,
@@ -49,21 +53,37 @@ fn mock() -> Metadata {
     }
 }
 
+fn resolve(letter: u8) -> Result<VolumeGuid> {
+    assert_eq!(letter, b'Q');
+    VolumeGuid::parse(GUID)
+}
+
+fn mock_client(server: Pipe) -> Result<Client> {
+    Ok(Client {
+        pipe: Some(server),
+        drive: DRIVE.into(),
+        guid: VolumeGuid::parse(GUID)?,
+        resolve,
+    })
+}
+
 fn session(metadata: Metadata) -> Result<(Client, thread::JoinHandle<Result<()>>)> {
+    session_with(metadata, resolve)
+}
+
+fn session_with(
+    metadata: Metadata,
+    resolve: impl Fn(u8) -> Result<VolumeGuid> + Send + 'static,
+) -> Result<(Client, thread::JoinHandle<Result<()>>)> {
     let (server, worker) = test_pair()?;
-    let handle = thread::spawn(move || serve(worker, DRIVE, metadata));
+    let guid = VolumeGuid::parse(GUID)?;
+    let handle = thread::spawn(move || serve(worker, DRIVE, guid, metadata, resolve));
     let hello = server.receive(
         &AtomicBool::new(false),
         Instant::now() + Duration::from_secs(3),
     )?;
     assert_eq!(hello, Packet::Hello(b'Q'));
-    Ok((
-        Client {
-            pipe: Some(server),
-            drive: DRIVE.into(),
-        },
-        handle,
-    ))
+    Ok((mock_client(server)?, handle))
 }
 
 #[test]
@@ -71,18 +91,34 @@ fn arguments_cannot_redirect_the_worker() {
     const NONCE: &str = "d270eaf462efc9d030c0b9f91d488a91";
     let parse = |args: &[&str]| arguments(args.iter().map(OsString::from));
     assert_eq!(
-        parse(&[NONCE, "4023", "q:"]).unwrap(),
-        (NONCE.into(), 4023, DRIVE.into())
+        parse(&[NONCE, "4023", "q:", GUID]).unwrap(),
+        (
+            NONCE.into(),
+            4023,
+            DRIVE.into(),
+            VolumeGuid::parse(GUID).unwrap()
+        )
     );
     for args in [
-        &[NONCE, "0", DRIVE][..],
-        &[NONCE, "-1", DRIVE],
-        &[NONCE, "+1", DRIVE],
-        &[NONCE, "4294967296", DRIVE],
-        &[NONCE, "1", r"\\.\C:"],
+        &[NONCE, "0", DRIVE, GUID][..],
+        &[NONCE, "-1", DRIVE, GUID],
+        &[NONCE, "+1", DRIVE, GUID],
+        &[NONCE, "4294967296", DRIVE, GUID],
+        &[NONCE, "1", r"\\.\C:", GUID],
         &[NONCE, "1", DRIVE, "C:"],
-        &["00000000000000000000000000000000", "1", DRIVE],
-        &[r"\\server\pipe\other", "1", DRIVE],
+        &[NONCE, "1", DRIVE, "00000000-0000-0000-0000-000000000000"],
+        &[NONCE, "1", DRIVE, "01234567-89ab-cdef-0123-456789abcdeg"],
+        &[NONCE, "1", DRIVE, "0123456789abcdef0123456789abcdef"],
+        &[
+            NONCE,
+            "1",
+            DRIVE,
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+        ],
+        &[NONCE, "1", DRIVE, GUID, "X:"],
+        &["00000000000000000000000000000000", "1", DRIVE, GUID],
+        &[r"\\server\pipe\other", "1", DRIVE, GUID],
+        &[NONCE, "1", DRIVE],
         &[NONCE, "1"],
         &[],
     ] {
@@ -118,14 +154,17 @@ fn journal_failures_allow_same_session_fallback() -> Result<()> {
     metadata.changed = |_, _, _, _| Ok(vec![0; MAX_IDS + 1]);
     let (mut client, worker) = session(metadata)?;
     let cancel = AtomicBool::new(false);
-    assert!(
-        !client
-            .capture()
-            .unwrap_err()
-            .to_string()
-            .contains("private diagnostic")
-    );
-    assert!(client.changed(CURSOR, CURSOR, &cancel).is_err());
+    let error = client.capture().unwrap_err();
+    assert!(error.is::<JournalUnavailable>());
+    assert!(!error.to_string().contains("private diagnostic"));
+    let error = client.changed(CURSOR, CURSOR, &cancel).unwrap_err();
+    assert!(error.is::<JournalUnavailable>());
+    let invalid = Cursor {
+        next_usn: -1,
+        ..CURSOR
+    };
+    let error = client.changed(invalid, CURSOR, &cancel).unwrap_err();
+    assert!(!error.is::<JournalUnavailable>());
     assert!(client.read_many(&[-1], &cancel).is_err());
     assert!(client.read_many(&[], &cancel)?.is_empty());
     let mut seen = 0;
@@ -150,9 +189,11 @@ fn invalid_requests_never_reach_a_metadata_provider() -> Result<()> {
         next_usn: i64::MAX,
         ..CURSOR
     };
+    let mut serial = None;
     dispatch(
         &mock(),
         DRIVE,
+        &mut serial,
         Packet::Changed(CURSOR, invalid),
         &cancel,
         &mut sink,
@@ -163,7 +204,7 @@ fn invalid_requests_never_reach_a_metadata_provider() -> Result<()> {
         Packet::Ids(vec![]),
         Packet::Failure,
     ] {
-        assert!(dispatch(&mock(), DRIVE, command, &cancel, &mut sink).is_err());
+        assert!(dispatch(&mock(), DRIVE, &mut serial, command, &cancel, &mut sink).is_err());
     }
     assert_eq!(packets, [Packet::JournalUnavailable]);
     Ok(())
@@ -194,6 +235,34 @@ fn partial_consumption_and_cancellation_close_session() -> Result<()> {
         assert!(client.capture().is_err());
         let _ = worker.join().unwrap();
     }
+    Ok(())
+}
+
+#[test]
+fn cancellation_abandons_a_pending_checkpoint_and_closes_the_pipe() -> Result<()> {
+    let (server, worker) = test_pair()?;
+    let mut client = mock_client(server)?;
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| -> Result<()> {
+        let capture = scope.spawn(|| client.capture_cancellable(&cancel));
+        let receive = || {
+            worker.receive(
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(3),
+            )
+        };
+        assert_eq!(receive()?, Packet::Capture);
+        cancel.store(true, Ordering::Release);
+        // Withhold the reply. A cancelled capture must disconnect on its own.
+        assert!(receive().is_err());
+        let disconnected = !worker.connected();
+        drop(worker);
+        assert!(disconnected);
+        let error = capture.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        Ok(())
+    })?;
+    assert!(client.capture().is_err());
     Ok(())
 }
 
