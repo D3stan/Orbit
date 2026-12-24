@@ -159,3 +159,27 @@ fn tied_pages_filter_before_skipping_and_limiting() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tree_is_flat_parent_first_and_bounded() -> Result<()> {
+    let db = index()?;
+    let ids = |p, depth, budget| -> Result<Vec<String>> {
+        Ok(tree(&db, p, depth, budget)?
+            .into_iter()
+            .map(|i| i.id)
+            .collect())
+    };
+    assert!(ids(ROOT, 0, 10)?.is_empty());
+    assert!(ids(ROOT, 3, 0)?.is_empty());
+    assert!(ids(0, 3, 10)?.is_empty()); // Root's parent is also a valid record ID.
+    assert_eq!(ids(ROOT, 1, 10)?, ["10", "0"]);
+    assert_eq!(ids(ROOT, 2, 10)?, ["10", "0", "11", "12"]);
+    assert_eq!(
+        ids(ROOT, 3, 10)?,
+        ["10", "0", "11", "12", "9007199254740993"]
+    );
+    assert_eq!(ids(ROOT, 3, 3)?, ["10", "11", "9007199254740993"]);
+    assert_eq!(ids(10, 2, 10)?, ["11", "12", "9007199254740993"]);
+    assert_eq!(ids(10, usize::MAX, 1)?, ["11"]);
+    Ok(())
+}

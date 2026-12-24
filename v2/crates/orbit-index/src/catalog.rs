@@ -5,7 +5,8 @@ use crate::storage;
 use anyhow::{Context, Result, ensure};
 use orbit_core::{Item, ROOT, Search, Summary};
 use rusqlite::{Connection, OptionalExtension, Row, Statement, ToSql};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[cfg(test)]
 mod tests;
@@ -155,6 +156,49 @@ fn fold(value: &str) -> String {
             if upper.next().is_none() { first } else { ch }
         })
         .collect()
+}
+
+/// Largest children first, with each directory preceding its descendants.
+/// Divide each level's width among visible folders in proportion to their size
+/// so a single wide directory can't crowd out all the deeper rings of the map.
+pub fn tree(db: &Connection, parent: i64, depth: usize, budget: usize) -> Result<Vec<Item>> {
+    if depth == 0 || budget == 0 {
+        return Ok(Vec::new());
+    }
+    let tx = db.unchecked_transaction()?;
+    let mut paths = Paths::new(&tx)?;
+    let mut children = tx.prepare(&format!(
+        "SELECT {COLUMNS} FROM nodes WHERE parent=? AND id<>? ORDER BY bytes DESC,id ASC LIMIT ?"
+    ))?;
+    let width = budget.div_ceil(depth) as f64;
+    let mut items = Vec::new();
+    let mut pending = BTreeMap::from([((Reverse(0_i64), parent), (1, width))]);
+    while let Some(((_, id), (level, share))) = pending.pop_first() {
+        let take = (share.ceil() as usize)
+            .clamp(1, budget - items.len())
+            .min(i64::MAX as usize);
+        let mut rows = children.query((id, ROOT, take))?;
+        let mut visible = 0.0;
+        let mut folders = Vec::new();
+        while let Some(row) = rows.next()? {
+            let item = paths.read(row)?;
+            visible += item.bytes as f64;
+            if level < depth && item.is_directory && item.bytes > 0 {
+                folders.push((Reverse(item.bytes), row.get::<_, i64>(0)?));
+            }
+            items.push(item);
+        }
+        if items.len() == budget {
+            break;
+        }
+        for (Reverse(bytes), child) in folders {
+            pending.insert(
+                (Reverse(bytes), child),
+                (level + 1, share * bytes as f64 / visible),
+            );
+        }
+    }
+    Ok(items)
 }
 
 struct Paths<'db> {
