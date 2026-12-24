@@ -2444,7 +2444,6 @@ dependencies = [
  "anyhow",
  "orbit-core",
  "orbit-index",
- "rusqlite",
  "tempfile",
  "windows-sys 0.61.2",
 ]

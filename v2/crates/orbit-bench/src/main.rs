@@ -4,7 +4,6 @@ use anyhow::{Context, Result, ensure};
 use generator::{BATCH, BRANCHES, Dataset, Totals};
 use orbit_core::{Cursor, Entry, Item, ROOT, Search};
 use orbit_index::{catalog, storage, writer};
-use rusqlite::Connection;
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -93,25 +92,28 @@ fn benchmark(count: usize, indexes: &Path) -> Result<()> {
         next_usn: 1000,
         serial: 456,
     };
-    let mut db = storage::open(&volume, true)?;
+    // Match v1's non-pooled, per-operation connections. Include configuration,
+    // closing and any final WAL checkpoint in the time for each operation.
     let start = Instant::now();
+    let mut db = storage::open(&volume, true)?;
     writer::replace(&mut db, &volume, Some(cursor), &cancel, |emit| {
         data.generate(emit)
     })?;
+    drop(db);
     report("writer::replace (including generation)", start);
-    validate(&db, &volume, cursor, count, &data).context("after replace")?;
+    validate(&volume, cursor, count, &data).context("after replace")?;
 
     let changes = data.changes();
     cursor.next_usn += BATCH as i64;
     let start = Instant::now();
+    let mut db = storage::open(&volume, true)?;
     writer::update(&mut db, &changes, &[], cursor, &cancel)?;
-    report("writer::update (100 files)", start);
-    validate(&db, &volume, cursor, count, &data).context("after update")?;
     drop(db);
+    report("writer::update (100 files)", start);
+    validate(&volume, cursor, count, &data).context("after update")?;
 
-    let db = storage::open(&volume, false)?;
     let start = Instant::now();
-    let tree = catalog::tree(&db, ROOT, 5, 1200)?;
+    let tree = catalog::tree(&storage::open(&volume, false)?, ROOT, 5, 1200)?;
     report("catalog::tree (root)", start);
     let root = ROOT.to_string();
     let children = tree.iter().filter(|item| item.parent_id == root);
@@ -123,7 +125,7 @@ fn benchmark(count: usize, indexes: &Path) -> Result<()> {
         ..Search::default()
     };
     let start = Instant::now();
-    let branches = catalog::search(&db, &browse)?;
+    let branches = catalog::search(&storage::open(&volume, false)?, &browse)?;
     report("catalog::search (browse root)", start);
     equal("branch count", BRANCHES, branches.len())?;
     check_branches(&data, branches.iter()).context("browse")?;
@@ -134,10 +136,11 @@ fn benchmark(count: usize, indexes: &Path) -> Result<()> {
         ..Search::default()
     };
     let start = Instant::now();
-    let hits = catalog::search(&db, &query)?;
+    let hits = catalog::search(&storage::open(&volume, false)?, &query)?;
+    let by_id: HashMap<_, _> = hits.iter().map(|hit| (hit.id.as_str(), hit)).collect();
     report("catalog::search (updated files)", start);
-    check_hits(&data, &volume, &changes, &hits)?;
-    drop(db);
+    equal("search result count", BATCH, hits.len())?;
+    check_hits(&data, &volume, &changes, &by_id)?;
 
     let mut disk = 0;
     for file in fs::read_dir(indexes)? {
@@ -195,13 +198,8 @@ fn totals(item: &Item) -> Totals {
     }
 }
 
-fn validate(
-    db: &Connection,
-    volume: &str,
-    cursor: Cursor,
-    count: usize,
-    data: &Dataset,
-) -> Result<()> {
+fn validate(volume: &str, cursor: Cursor, count: usize, data: &Dataset) -> Result<()> {
+    let db = &storage::open(volume, false)?;
     equal("checkpoint", Some(cursor), writer::checkpoint(db)?)?;
     let total = data.total();
     equal(
@@ -246,9 +244,13 @@ fn check_branches<'a>(data: &Dataset, branches: impl Iterator<Item = &'a Item>) 
     Ok(())
 }
 
-fn check_hits(data: &Dataset, volume: &str, changes: &[Entry], hits: &[Item]) -> Result<()> {
-    equal("search result count", BATCH, hits.len())?;
-    let by_id: HashMap<_, _> = hits.iter().map(|hit| (hit.id.as_str(), hit)).collect();
+fn check_hits(
+    data: &Dataset,
+    volume: &str,
+    changes: &[Entry],
+    by_id: &HashMap<&str, &Item>,
+) -> Result<()> {
+    equal("distinct search hits", BATCH, by_id.len())?;
     for file in changes {
         let hit = by_id
             .get(file.id.to_string().as_str())

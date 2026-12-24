@@ -5,7 +5,7 @@ Compare the prebuilt C# and Rust Release benchmarks on synthetic records.
 .DESCRIPTION
 Runs each executable once per iteration, alternating which runs first.
 Reports medians of the stages and sizes printed by the benchmarks. The stage
-timers exclude process startup and may include different database setup work.
+timers include per-operation database open and close, and exclude process startup.
 .PARAMETER JsonPath
 Write the paths, settings, individual measurements in run order, and medians
 to this file after all runs pass. Times are in ms and sizes are in MiB.

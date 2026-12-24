@@ -8,7 +8,6 @@ publish.workspace = true
 anyhow.workspace = true
 orbit-core.workspace = true
 orbit-index.workspace = true
-rusqlite.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
