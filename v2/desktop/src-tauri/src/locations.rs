@@ -105,7 +105,7 @@ pub fn folders() -> Vec<Location> {
 }
 
 #[tauri::command]
-pub async fn pick_folder() -> Result<Option<String>, String> {
+pub async fn pick_folder(state: tauri::State<'_, super::Access>) -> Result<Option<String>, String> {
     let Some(handle) = rfd::AsyncFileDialog::new()
         .set_title("Choose a local folder to scan")
         .pick_folder()
@@ -117,7 +117,7 @@ pub async fn pick_folder() -> Result<Option<String>, String> {
         .path()
         .to_str()
         .ok_or("This path cannot be represented in UTF-8.")?;
-    storage::normalize(path)
-        .map(Some)
-        .map_err(|e| e.to_string())
+    let root = storage::normalize(path).map_err(|e| e.to_string())?;
+    state.grant(&root);
+    Ok(Some(root))
 }
