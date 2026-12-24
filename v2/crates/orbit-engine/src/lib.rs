@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
-    fs::{self, OpenOptions},
+    fs::{File, OpenOptions},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -85,18 +85,8 @@ pub fn scan(
     } else {
         volume.clone()
     };
-    fs::create_dir_all(storage::location()?)?;
-    // Serialize scan discovery as well as writes across CLI and desktop processes.
-    // OS locks are released even after an abnormal exit; the empty marker is reusable.
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(storage::file_for(&volume)?.with_extension("lock"))?;
-    lock.try_lock()
-        .context("Another scan of this location is already running")?;
-    let mut db = storage::open(&volume, true)?;
+    let (_lock, mut db) = open_for_scan(&volume, fast)?;
+    check(cancel)?;
     if fast {
         let reader = session.context("Missing approved reader session")?;
         scan_ntfs(&mut db, &volume, reader, force, cancel, progress)?;
@@ -117,6 +107,30 @@ pub fn scan(
         })?;
     }
     catalog::summary(&db)
+}
+
+fn open_for_scan(volume: &str, fast: bool) -> Result<(File, Connection)> {
+    if fast {
+        storage::prepare_private_index(volume)?;
+    } else {
+        storage::prepare_standard_index()?;
+    }
+    // Serialize scan discovery as well as writes across CLI and desktop processes.
+    // OS locks are released even after an abnormal exit; the empty marker is reusable.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(storage::file_for(volume)?.with_extension("lock"))?;
+    lock.try_lock()
+        .context("Another scan of this location is already running")?;
+    let db = if fast {
+        storage::open_private(volume)?
+    } else {
+        storage::open(volume, true)?
+    };
+    Ok((lock, db))
 }
 
 // An expired journal can be recovered with one new baseline. A failed file

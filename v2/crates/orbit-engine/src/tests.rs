@@ -92,6 +92,72 @@ fn fast_scans_require_the_exact_approved_drive() {
     assert!(validate_session(r"Q:\temp", Some("Q:")).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn standard_first_store_supports_private_replacement() -> Result<()> {
+    use std::{env, fs, process::Command};
+    const CHILD: &str = "ORBIT_TEST_PRIVATE_STORE";
+    const VOLUME: &str = "Q:";
+    if env::var_os(CHILD).is_none() {
+        // The shared temp directory can have intentionally broad permissions.
+        // Test the actual ancestor policy in a disposable sibling of Orbit.
+        let sandbox = tempfile::Builder::new()
+            .prefix("orbit-storage-test-")
+            .tempdir_in(env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)?;
+        let status = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "tests::standard_first_store_supports_private_replacement",
+                "--nocapture",
+            ])
+            .env_remove("ORBIT_V2_INDEX_DIR")
+            .env("LOCALAPPDATA", sandbox.path())
+            .env(CHILD, sandbox.path())
+            .current_dir(sandbox.path())
+            .status()?;
+        assert!(status.success());
+        assert!(sandbox.path().join("Orbit/v2/Indexes").is_dir());
+        return Ok(());
+    }
+    let sandbox = env::current_dir()?;
+    assert_eq!(env::var_os(CHILD).as_deref(), Some(sandbox.as_os_str()));
+    let dir = sandbox.join("Orbit/v2/Indexes");
+    assert_eq!(storage::location()?, dir);
+    assert!(!dir.exists());
+    let (lock, mut db) = open_for_scan(VOLUME, false)?;
+    writer::replace_standard(&mut db, VOLUME, &AtomicBool::new(false), |emit| {
+        emit(record(ROOT, 0))?;
+        Ok((0, 7))
+    })?;
+    assert!(open_for_scan(VOLUME, true).is_err());
+    drop(db);
+    drop(lock);
+    let (lock, mut db) = open_for_scan(VOLUME, true)?;
+    assert_eq!(
+        db.pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))?,
+        2
+    );
+    let mut mock = Mock {
+        cursors: [at(0), at(10)].into(),
+        ..Mock::default()
+    };
+    run(&mut db, &mut mock, false)?;
+    storage::prepare_private_index(VOLUME)?;
+    assert_eq!(writer::checkpoint(&db)?, Some(at(10)));
+    drop(db);
+    drop(lock);
+    let marker = storage::file_for(VOLUME)?.with_extension("lock");
+    fs::remove_file(&marker)?;
+    fs::write(dir.join("unrelated.txt"), b"unrelated")?;
+    assert!(open_for_scan(VOLUME, true).is_err());
+    assert!(!marker.exists());
+    assert_eq!(
+        writer::checkpoint(&storage::open(VOLUME, false)?)?,
+        Some(at(10))
+    );
+    Ok(())
+}
+
 #[test]
 fn journal_transport_failure_never_retries_or_publishes() -> Result<()> {
     for force in [false, true] {

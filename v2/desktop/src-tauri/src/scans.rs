@@ -153,6 +153,9 @@ pub async fn scan<R: tauri::Runtime>(
             orbit_reader::require_unprivileged()?;
             let verified = pairing::verify_reader()?;
             let selected = Client::prepare(&volume)?;
+            // Refuse unsafe storage before showing the native dialog or requesting UAC.
+            // The engine repeats these checks for each monitoring pass.
+            storage::prepare_private_index(&volume)?;
             Some(guard.approved_session(
                 || approve_ntfs(&volume, watch),
                 |cancel| selected.start(verified, cancel),

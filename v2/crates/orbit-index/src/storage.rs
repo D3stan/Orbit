@@ -53,6 +53,22 @@ pub fn location() -> Result<PathBuf> {
     Ok(configured_location()?.0)
 }
 
+/// A Standard scan can be the first writer in the store later used by Fast.
+/// Create the default directory with private inheritance from the outset.
+/// Standard-only overrides may use other filesystems and are user-managed.
+pub fn prepare_standard_index() -> Result<()> {
+    let (dir, default) = configured_location()?;
+    #[cfg(windows)]
+    if default {
+        return private::prepare(&dir, true).context(
+            "Cannot prepare the private Orbit index. Check the folder permissions or set ORBIT_V2_INDEX_DIR to a dedicated directory.",
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = default;
+    Ok(fs::create_dir_all(dir)?)
+}
+
 /// Check the destination before opening even the scan lock. Only the default
 /// Orbit subdirectories can be created; overrides must already be private.
 /// This is a point-in-time check: it trusts the current user, administrators
@@ -123,7 +139,7 @@ fn connect(path: &Path, access: Access) -> Result<Connection> {
 pub fn open(volume: &str, writable: bool) -> Result<Connection> {
     let path = file_for(volume)?;
     if writable {
-        fs::create_dir_all(location()?)?;
+        prepare_standard_index()?;
         connect(&path, Access::Standard)
     } else {
         connect(&path, Access::Query)
