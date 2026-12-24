@@ -5,6 +5,8 @@
 mod native;
 mod record;
 mod runs;
+#[cfg(test)]
+mod tests;
 mod volume;
 
 use std::sync::atomic::{AtomicBool, Ordering};

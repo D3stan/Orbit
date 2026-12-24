@@ -1,0 +1,618 @@
+//! Synthetic NTFS records and volume layout derived from Tests/MftChecks.cs.
+//! No native handles, user files, elevation or volume access are needed.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::*;
+
+const MODIFIED: i64 = 1_690_000_000;
+const SEQUENCE: u16 = 0x8001;
+const FILETIME: i64 = (MODIFIED + 11_644_473_600) * 10_000_000;
+
+fn put<const N: usize>(dst: &mut [u8], pos: usize, value: [u8; N]) {
+    dst[pos..pos + N].copy_from_slice(&value);
+}
+
+fn reference(id: i64) -> [u8; 8] {
+    (id as u64 | (u64::from(SEQUENCE) << 48)).to_le_bytes()
+}
+
+fn list_item(kind: u32, id: i64, vcn: i64) -> [u8; 32] {
+    let mut item = [0; 32];
+    put(&mut item, 0, kind.to_le_bytes());
+    item[4] = 32;
+    put(&mut item, 8, vcn.to_le_bytes());
+    put(&mut item, 16, reference(id));
+    item
+}
+
+fn info(flags: u32) -> Vec<u8> {
+    let mut v = [0; 72];
+    put(&mut v, 8, FILETIME.to_le_bytes());
+    put(&mut v, 32, flags.to_le_bytes());
+    resident(STANDARD_INFO, &v)
+}
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn link(text: &str, namespace: u8, parent: i64) -> Vec<u8> {
+    let mut value = vec![0; 66];
+    put(&mut value, 0, reference(parent));
+    value[64] = text.encode_utf16().count() as u8;
+    value[65] = namespace;
+    value.extend(utf16(text));
+    resident(FILE_NAME, &value)
+}
+
+fn name(text: &str) -> Vec<u8> {
+    link(text, 1, 5)
+}
+
+fn resident(kind: u32, value: &[u8]) -> Vec<u8> {
+    named(kind, value, "")
+}
+
+fn named(kind: u32, value: &[u8], stream: &str) -> Vec<u8> {
+    let stream = utf16(stream);
+    let start = (24 + stream.len()).next_multiple_of(8);
+    let len = (start + value.len()).next_multiple_of(8);
+    let mut a = vec![0; len];
+    put(&mut a, 0, kind.to_le_bytes());
+    put(&mut a, 4, (len as u32).to_le_bytes());
+    a[9] = (stream.len() / 2) as u8;
+    a[10] = 24;
+    a[24..24 + stream.len()].copy_from_slice(&stream);
+    put(&mut a, 16, (value.len() as u32).to_le_bytes());
+    put(&mut a, 20, (start as u16).to_le_bytes());
+    a[start..start + value.len()].copy_from_slice(value);
+    a
+}
+
+fn extent(kind: u32, length: i64, capacity: i64, first: i64, last: i64, pairs: &[u8]) -> Vec<u8> {
+    let len = (65 + pairs.len()).next_multiple_of(8);
+    let mut a = vec![0; len];
+    put(&mut a, 0, kind.to_le_bytes());
+    put(&mut a, 4, (len as u32).to_le_bytes());
+    a[8] = 1;
+    put(&mut a, 16, first.to_le_bytes());
+    put(&mut a, 24, last.to_le_bytes());
+    a[32] = 64;
+    put(&mut a, 40, capacity.to_le_bytes());
+    put(&mut a, 48, length.to_le_bytes());
+    put(&mut a, 56, length.to_le_bytes());
+    a[64..64 + pairs.len()].copy_from_slice(pairs);
+    a
+}
+
+fn special_data(len: i64, capacity: i64, last: i64, flags: u16, physical: i64) -> Vec<u8> {
+    let mut a = extent(DATA, len, capacity, 0, last, &[0; 8]);
+    put(&mut a, 12, flags.to_le_bytes());
+    a[32] = 72;
+    put(&mut a, 64, physical.to_le_bytes());
+    a
+}
+
+/// The FSCTL view of a record can differ from the raw disk image.
+struct Disk {
+    sector: usize,
+    cluster: usize,
+    size: usize,
+    stride: usize,
+    count: i64,
+    clusters: i64,
+    records: BTreeMap<i64, Vec<u8>>,
+    bytes: Vec<u8>,
+    requests: Vec<i64>,
+    short_read: bool,
+    short_control: bool,
+    use_record_sequence: bool,
+    cancel_after_request: Option<Arc<AtomicBool>>,
+}
+
+impl Disk {
+    fn new(sector: usize, size: usize, stride: usize) -> Self {
+        Self {
+            sector,
+            cluster: sector,
+            size,
+            stride,
+            count: 25,
+            clusters: 128,
+            records: BTreeMap::new(),
+            bytes: vec![0; 128 * sector],
+            requests: Vec::new(),
+            short_read: false,
+            short_control: false,
+            use_record_sequence: false,
+            cancel_after_request: None,
+        }
+    }
+
+    fn set(&mut self, id: i64, flags: u8, attrs: impl IntoIterator<Item = Vec<u8>>) {
+        let mut rec = vec![0; self.size];
+        rec[..4].copy_from_slice(b"FILE");
+        let words = self.size / self.stride + 1;
+        rec[4] = 48;
+        put(&mut rec, 6, (words as u16).to_le_bytes());
+        put(&mut rec, 16, SEQUENCE.to_le_bytes());
+        rec[18] = 1;
+        let mut pos = (48 + words * 2).next_multiple_of(8);
+        put(&mut rec, 20, (pos as u16).to_le_bytes());
+        rec[22] = flags;
+        put(&mut rec, 28, (self.size as u32).to_le_bytes());
+        put(&mut rec, 44, (id as u32).to_le_bytes());
+        for attr in attrs {
+            rec[pos..pos + attr.len()].copy_from_slice(&attr);
+            pos += attr.len();
+        }
+        put(&mut rec, pos, u32::MAX.to_le_bytes());
+        put(&mut rec, 24, (pos as u32 + 8).to_le_bytes());
+        put(&mut rec, 48, 0xbeef_u16.to_le_bytes());
+        for n in 1..words {
+            let end = n * self.stride;
+            rec.copy_within(end - 2..end, 48 + 2 * n);
+            put(&mut rec, end - 2, 0xbeef_u16.to_le_bytes());
+        }
+        self.records.insert(id, rec);
+    }
+
+    fn edit(&mut self, id: i64) -> &mut [u8] {
+        self.records.get_mut(&id).unwrap()
+    }
+
+    fn read(&mut self) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        Volume::new(self, &AtomicBool::new(false))?.read(&mut |entry| {
+            entries.push(entry);
+            Ok(())
+        })?;
+        Ok(entries)
+    }
+
+    fn many(&mut self, ids: &[i64]) -> Result<Vec<Entry>> {
+        Volume::new(self, &AtomicBool::new(false))?.read_many(ids)
+    }
+}
+
+impl Device for Disk {
+    fn control(&mut self, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize> {
+        if code == 0x90064 {
+            assert!(input.is_empty());
+            put(output, 16, self.clusters.to_le_bytes());
+            put(output, 40, (self.sector as u32).to_le_bytes());
+            put(output, 44, (self.cluster as u32).to_le_bytes());
+            put(output, 48, (self.size as u32).to_le_bytes());
+            put(output, 56, (self.count * self.size as i64).to_le_bytes());
+            put(output, 64, 40_i64.to_le_bytes());
+            return Ok(96);
+        }
+        assert_eq!(code, 0x90068);
+        let request = i64::from_le_bytes(input.try_into().unwrap());
+        self.requests.push(request);
+        if let Some(cancel) = &self.cancel_after_request {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let (&id, rec) = self
+            .records
+            .range(..=request)
+            .rev()
+            .find(|&(&id, rec)| id == request || rec[22] != 0)
+            .context("Missing mock record")?;
+        put(output, 0, reference(id));
+        if self.use_record_sequence {
+            output[6..8].copy_from_slice(&rec[16..18]);
+        }
+        put(output, 8, (self.size as u32).to_le_bytes());
+        output[12..12 + self.size].copy_from_slice(rec);
+        Ok(if self.short_control {
+            11
+        } else {
+            12 + self.size
+        })
+    }
+
+    fn read_at(&mut self, position: i64, dst: &mut [u8]) -> Result<usize> {
+        let pos = usize::try_from(position)?;
+        assert!(pos.is_multiple_of(self.sector));
+        assert!(dst.len().is_multiple_of(self.sector));
+        assert_eq!(dst.as_ptr().align_offset(self.sector), 0);
+        if self.short_read {
+            return Ok(23);
+        }
+        // Deliberately return short, whole-sector reads to force retries.
+        let len = dst.len().min(self.sector * 2);
+        dst[..len].copy_from_slice(&self.bytes[pos..pos + len]);
+        Ok(len)
+    }
+}
+
+fn fragmented(sector: usize, size: usize, stride: usize) -> Disk {
+    let mut disk = Disk::new(sector, size, stride);
+    let length = size * 25;
+    let clusters = length.div_ceil(sector);
+    let list = list_item(DATA, 15, 5);
+    put(&mut disk.bytes, 6 * sector, list);
+    disk.set(
+        0,
+        1,
+        [
+            name("$MFT"),
+            extent(
+                ATTRIBUTE_LIST,
+                list.len() as i64,
+                sector as i64,
+                0,
+                0,
+                &[0x11, 1, 6],
+            ),
+            extent(
+                DATA,
+                length as i64,
+                (clusters * sector) as i64,
+                0,
+                4,
+                &[0x11, 3, 40, 0x11, 2, 226],
+            ),
+        ],
+    );
+    disk.set(
+        15,
+        1,
+        [extent(
+            DATA,
+            0,
+            0,
+            5,
+            clusters as i64 - 1,
+            &[0x11, (clusters - 5) as u8, 70],
+        )],
+    );
+    put(disk.edit(15), 32, reference(0));
+    disk.set(5, 3, [name(".")]);
+    disk.set(
+        8,
+        1,
+        [
+            name("$BadClus"),
+            named(DATA, &[0; 13], "BAD"),
+            resident(DATA, &[]),
+        ],
+    );
+    disk.set(11, 3, [name("$Extend")]);
+    disk.set(12, 1, []);
+    let unicode = "a".repeat(187) + "東京💫";
+    disk.set(
+        17,
+        1,
+        [
+            info(0x400),
+            link("DOS~1", 2, 5),
+            name(&unicode),
+            resident(DATA, &[1, 2, 3]),
+        ],
+    );
+    disk.set(
+        18,
+        3,
+        [
+            name("link"),
+            resident(REPARSE_POINT, &[1]),
+            resident(DATA, &[9]),
+        ],
+    );
+    disk.set(
+        19,
+        1,
+        [name("compressed"), special_data(9000, 16384, 3, 1, 4096)],
+    );
+    let list = [list_item(FILE_NAME, 21, 0), list_item(DATA, 21, 0)].concat();
+    disk.set(20, 1, [info(0), resident(ATTRIBUTE_LIST, &list)]);
+    disk.set(21, 1, [name("external"), resident(DATA, &[1, 2])]);
+    put(disk.edit(21), 32, reference(20));
+    disk.set(
+        22,
+        1,
+        [name("sparse"), special_data(1 << 40, 1 << 40, 0, 0x8000, 0)],
+    );
+    disk.set(23, 0, [name("deleted")]);
+    disk.set(24, 1, [name("tail"), extent(DATA, 4097, 8192, 0, 1, &[])]);
+
+    // Split the stream across three runs, including a negative relative LCN
+    // and a continuation whose first LCN is absolute. Corrupt only the raw view.
+    let mut stream = vec![0; clusters * sector];
+    for id in 0..25 {
+        if !disk.records.contains_key(&id) {
+            disk.set(id, 0, []);
+        }
+        let pos = id as usize * size;
+        stream[pos..pos + size].copy_from_slice(&disk.records[&id]);
+    }
+    stream[18 * size + stride - 1] ^= 1;
+    stream[19 * size] = 0;
+    for (first, end, physical) in [(0, 3, 40), (3, 5, 10), (5, clusters, 70)] {
+        let bytes = &stream[first * sector..end * sector];
+        let pos = physical * sector;
+        disk.bytes[pos..pos + bytes.len()].copy_from_slice(bytes);
+    }
+    disk
+}
+
+#[test]
+fn fragmented_mft_and_bulk_lookups_agree() -> Result<()> {
+    for (sector, size, stride) in [
+        (512, 1024, 512),
+        (4096, 1024, 512),
+        (4096, 4096, 512),
+        (4096, 4096, 4096),
+    ] {
+        let mut disk = fragmented(sector, size, stride);
+        let entries = disk.read()?;
+        assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
+        let ids = [0, 5, 8, 11, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24];
+        assert_eq!(disk.many(&ids)?, entries);
+        let by_id: BTreeMap<_, _> = entries.into_iter().map(|e| (e.id, e)).collect();
+        assert_eq!(by_id.len(), 10);
+        assert_eq!(by_id[&0].name, "$MFT");
+        assert_eq!(by_id[&0].size, 25 * size as i64);
+        assert_eq!(by_id[&5].parent_id, 0);
+        assert!(by_id[&5].is_directory && by_id[&11].is_directory);
+        assert_eq!((by_id[&8].size, by_id[&8].allocated), (0, 0));
+        assert_eq!(
+            by_id[&17],
+            Entry {
+                id: 17,
+                parent_id: 5,
+                name: "a".repeat(187) + "東京💫",
+                is_directory: false,
+                size: 3,
+                allocated: 0,
+                modified_utc: MODIFIED,
+                reparse: true,
+            }
+        );
+        assert!(by_id[&18].is_directory && by_id[&18].reparse);
+        assert_eq!((by_id[&18].size, by_id[&18].allocated), (0, 0));
+        assert_eq!((by_id[&19].size, by_id[&19].allocated), (9000, 4096));
+        assert_eq!(by_id[&20].name, "external");
+        assert_eq!(by_id[&20].size, 2);
+        assert_eq!((by_id[&22].size, by_id[&22].allocated), (1 << 40, 0));
+        assert_eq!((by_id[&24].size, by_id[&24].allocated), (4097, 8192));
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_extensions_and_missing_listed_data_fail() {
+    let mut disk = fragmented(512, 1024, 512);
+    disk.edit(15)[16] ^= 1;
+    disk.use_record_sequence = true;
+    assert!(disk.read().is_err()); // FSCTL and record agree, list is stale.
+    disk.edit(21)[38] ^= 1;
+    assert!(disk.many(&[20]).is_err()); // Extension points back to a reused base.
+    disk.set(21, 1, [name("external")]);
+    put(disk.edit(21), 32, reference(20));
+    assert!(disk.many(&[20]).is_err());
+    let mut stale = list_item(DATA, 20, 0);
+    stale[22] ^= 1;
+    disk.set(20, 1, [name("base"), resident(ATTRIBUTE_LIST, &stale)]);
+    assert!(disk.many(&[20]).is_err());
+}
+
+#[test]
+fn crosses_four_mib_boundary_without_per_record_requests() -> Result<()> {
+    let mut disk = Disk::new(512, 1024, 512);
+    disk.cluster = 4096;
+    disk.clusters = 1100;
+    disk.count = 4097;
+    disk.bytes.resize(1100 * 4096, 0);
+    let runs = [0x12, 0, 4, 40, 0x11, 1, 226];
+    disk.set(
+        0,
+        1,
+        [
+            name("$MFT"),
+            extent(DATA, 4097 * 1024, 1025 * 4096, 0, 1024, &runs),
+        ],
+    );
+    disk.set(5, 3, [name(".")]);
+    disk.set(4096, 1, [name("after block"), resident(DATA, &[7, 8])]);
+    for id in 0..=4096 {
+        if !disk.records.contains_key(&id) {
+            disk.set(id, 0, []);
+        }
+        let pos = if id == 4096 {
+            10 * 4096
+        } else {
+            40 * 4096 + id as usize * 1024
+        };
+        disk.bytes[pos..pos + 1024].copy_from_slice(&disk.records[&id]);
+    }
+    let files = disk.read()?;
+    assert_eq!(files.len(), 3);
+    assert_eq!(
+        (files[2].id, files[2].size, files[2].name.as_str()),
+        (4096, 2, "after block")
+    );
+    assert_eq!(disk.requests, [0]);
+    Ok(())
+}
+
+#[test]
+fn bulk_preserves_48_bit_ids_and_accepts_restored_trailers() -> Result<()> {
+    let mut disk = Disk::new(512, 1024, 512);
+    let id = 0xffff_8000_0000;
+    let parent = 0x8123_1234_5678;
+    disk.count = id + 1;
+    disk.clusters = 1 << 50;
+    disk.set(5, 3, [name(".")]);
+    disk.set(16, 0, [name("deleted")]);
+    disk.set(
+        id,
+        1,
+        [link("current", 1, parent), info(0), resident(DATA, &[123])],
+    );
+    put(disk.edit(id), 510, [0; 2]);
+    put(disk.edit(id), 1022, [0; 2]);
+    assert_eq!(
+        disk.many(&[16, 17, id, ID_MASK])?,
+        [Entry {
+            id,
+            parent_id: parent,
+            name: "current".into(),
+            is_directory: false,
+            size: 1,
+            allocated: 0,
+            modified_utc: MODIFIED,
+            reparse: false,
+        }]
+    );
+    assert_eq!(disk.requests, [16, 17, id]);
+    disk.edit(id)[16] ^= 1;
+    assert!(disk.many(&[id]).is_err());
+    assert!(disk.many(&[-1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_mapping_pairs_and_incomplete_reads_fail() {
+    let mut disk = Disk::new(512, 1024, 512);
+    let cases: &[&[u8]] = &[
+        &[0x11, 50, 39],
+        &[0x01, 50],
+        &[0x11, 0, 40],
+        &[0x11, 49, 40],
+        &[0x11, 50, 120],
+        &[0x11, 25, 40, 0x11, 25, 4],
+        &[0x88, 50, 40],
+        &[0x11, 25, 40, 0x11, 25, 216],
+        &[
+            0x11, 25, 40, 0x81, 25, 255, 255, 255, 255, 255, 255, 255, 127,
+        ],
+    ];
+    for pairs in cases {
+        disk.set(0, 1, [extent(DATA, 25600, 25600, 0, 49, pairs)]);
+        assert!(disk.read().is_err(), "pairs {pairs:?}");
+    }
+    disk.set(0, 1, [extent(DATA, 25600, 25600, 0, 49, &[0x11, 50, 40])]);
+    disk.short_read = true;
+    assert!(disk.read().is_err());
+}
+
+#[test]
+fn malformed_records_and_geometry_fail() {
+    let mut disk = Disk::new(512, 1024, 512);
+    disk.set(17, 1, [name("mixed fixups")]);
+    put(disk.edit(17), 510, [0; 2]);
+    assert!(disk.many(&[17]).is_err());
+    disk.set(17, 1, [name("bad"), extent(DATA, 1, -1, 0, 0, &[])]);
+    assert!(disk.many(&[17]).is_err());
+    disk.set(17, 1, [name("bad"), resident(ATTRIBUTE_LIST, &[0; 32])]);
+    assert!(disk.many(&[17]).is_err());
+    disk.edit(17)[60] = 0;
+    assert!(disk.many(&[17]).is_err());
+    disk.set(17, 1, [name("bad")]);
+    disk.short_control = true;
+    assert!(disk.many(&[17]).is_err());
+    disk.clusters = i64::MAX;
+    assert!(Volume::new(&mut disk, &AtomicBool::new(false)).is_err());
+}
+
+#[test]
+fn hardlinks_are_counted_once_and_standard_info_overrides_name_time() -> Result<()> {
+    let mut disk = Disk::new(512, 1024, 512);
+    let mut first = link("first", 3, 11);
+    put(&mut first, 24 + 16, (FILETIME - 10_000_000).to_le_bytes());
+    let names = [
+        link("DOS~1", 2, 12),
+        link("posix", 0, 10),
+        first,
+        name("second"),
+    ];
+    disk.set(17, 1, names.clone());
+    disk.set(18, 1, names.into_iter().chain([info(0)]));
+    let files = disk.many(&[17, 18])?;
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|e| e.name == "first" && e.parent_id == 11));
+    assert_eq!(files[0].modified_utc, MODIFIED - 1);
+    assert_eq!(files[1].modified_utc, MODIFIED);
+    Ok(())
+}
+
+#[test]
+fn root_and_orphan_safeguards() -> Result<()> {
+    let mut disk = Disk::new(512, 1024, 512);
+    disk.set(5, 1, [name(".")]);
+    assert!(disk.many(&[5]).is_err());
+    disk.set(5, 3, []);
+    assert!(disk.many(&[5]).is_err());
+    disk.set(5, 3, [name(".")]);
+    disk.edit(5)[56 + 24 + 6] ^= 1;
+    assert!(disk.many(&[5]).is_err());
+    disk.set(17, 1, []);
+    assert!(disk.many(&[17]).is_err());
+    disk.edit(17)[18] = 0;
+    assert!(disk.many(&[17])?.is_empty());
+    for parent in [0, 17] {
+        disk.set(17, 1, [link("invalid", 1, parent)]);
+        assert!(disk.many(&[17]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_and_consumer_errors_stop_io() -> Result<()> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut disk = fragmented(512, 1024, 512);
+    let result = Volume::new(&mut disk, &cancel)?.read(&mut |_| anyhow::bail!("consumer stopped"));
+    assert_eq!(result.unwrap_err().to_string(), "consumer stopped");
+    let mut emitted = 0;
+    let result = Volume::new(&mut disk, &cancel)?.read(&mut |_| {
+        emitted += 1;
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(emitted, 1);
+    cancel.store(false, Ordering::Relaxed);
+    disk.requests.clear();
+    disk.cancel_after_request = Some(cancel.clone());
+    assert!(
+        Volume::new(&mut disk, &cancel)?
+            .read_many(&[5, 17])
+            .is_err()
+    );
+    assert_eq!(disk.requests, [5]);
+    Ok(())
+}
+
+#[test]
+fn public_preconditions_do_not_open_devices() -> Result<()> {
+    let cancel = AtomicBool::new(true);
+    assert!(
+        read("", &cancel, &mut |_| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled")
+    );
+    assert!(
+        read_many("", &[5], &cancel)
+            .unwrap_err()
+            .to_string()
+            .contains("cancelled")
+    );
+    cancel.store(false, Ordering::Relaxed);
+    assert!(read_many("", &[], &cancel)?.is_empty());
+    assert!(
+        read_many("", &[ID_MASK + 1], &cancel)
+            .unwrap_err()
+            .to_string()
+            .contains("record number")
+    );
+    for drive in ["", "1:", "C", "C:/", r"\\.\C:", "a:\0"] {
+        assert!(read_many(drive, &[5], &cancel).is_err());
+    }
+    Ok(())
+}
