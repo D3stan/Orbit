@@ -54,20 +54,48 @@ The default store requires private permissions on a fixed local NTFS drive. To u
 
 **No roots are shared by default.** The Model Context Protocol (MCP) server lets a connected agent query saved scans. It cannot start a scan, request elevation, open file contents or change your files.
 
-1. Scan a specific folder or drive. Open **Settings → MCP setup** and select the exact scans to share. Leaving everything unchecked generates a configuration that shares nothing.
+1. Scan a specific folder or drive. Open **Settings → MCP setup** and select the exact scans to share. To hide private folders, enter absolute paths under **Exclude folders**, one per line. Leaving everything unchecked with no exclusions generates a configuration that shares nothing.
 2. For a Fast index, review **Allow Fast indexes**. This permission applies to all selected locations, including future Fast scans that replace a Standard scan. Use separate server configurations to isolate permissions.
-3. Click **Generate configuration**. Choose **OpenCode** or **Generic MCP**, then **Copy configuration**. The generated JSON uses the executable next to the running desktop and includes `ORBIT_STORE_DIR` for an explicit override. Keep the package in that location or regenerate the configuration after moving it.
-4. In OpenCode, merge the `orbit` entry into `mcp.servers` in `opencode.json`. Other clients using `mcpServers` can use the generic entry. Keep existing servers. Paste the full JSON only into an empty configuration. Save and reload the client if required. For OpenCode, `opencode mcp list` shows the connection status.
+3. Click **Generate configuration**. For **Claude Code**, use **Copy command**, review the `claude mcp add` command and run it in PowerShell from your project directory. Check with `claude mcp get orbit`. To revoke access, run `claude mcp remove orbit` from the same directory. Orbit never runs these commands. For **OpenCode** or **Generic MCP**, use **Copy configuration**. All three options use the bundled server and include `ORBIT_STORE_DIR` for an explicit override. Regenerate the configuration after moving the package.
+4. In OpenCode, merge the `orbit` entry into `mcp.servers` in `opencode.json`. Other JSON clients using `mcpServers` can use the generic entry. Keep existing servers. Paste the full JSON only into an empty configuration. Save and reload the client if required. For OpenCode, `opencode mcp list` shows the connection status.
 5. Ask: “Use `orbit_volumes` to list the scans I shared.” Check that only the intended roots appear. Then try “Use `orbit_largest` to show the ten largest files in my shared folder.” For comparisons, `orbit_growth` needs history on different UTC days. Remove the client entry or its `--share` arguments and reload the client to revoke access. Closing Settings clears the wizard selections; it cannot change a configuration you already copied.
 
 To configure a client manually, launch `orbit-mcp.exe` over standard input/output with one `--share` per indexed root. For example, from the package directory:
 
 ```powershell
-.\orbit-mcp.exe --share 'C:\Projects' --share 'D:\Photos'
+.\orbit-mcp.exe --share 'C:\Projects' --share 'D:\Photos' --exclude 'C:\Projects\Private'
 ```
 
 The server provides read-only access to indexed metadata. Names and paths can reveal sensitive information, and your client may send results to a model provider. Share only roots you have permission to disclose. To narrow access, scan and share a specific folder instead of its entire drive.
 
-Sharing a standard index does **not** authorize access to a subsequent fast scan. Journal-backed indexes require the additional `--include-elevated` flag. `--share-all` covers current and future roots, so prefer individual `--share` arguments. The packaged `opencode.mcp.example.json` starts with no shares. To use it, adjust the executable path and add the chosen arguments as separate strings to its `command` array. No client registration is performed by Orbit.
+Repeat `--exclude` for each folder to hide. This filters the path, its descendants and any separately indexed roots beneath it for this server. Folder totals reflect visible data. History comparisons are unavailable on filtered roots, because older names and totals could expose private data. Exclusions follow indexed paths, case-insensitively. If you rename or move a private folder, update the configuration **before refreshing**. Other paths to the same data, such as hard links, can still be visible. Keep the client configuration private: it contains the excluded paths. For sensitive data, prefer sharing only a separately scanned public folder.
+
+Sharing a Standard index does **not** authorize access to a subsequent Fast scan. Journal-backed indexes require the additional `--include-elevated` flag. `--share-all` covers current and future roots, so prefer individual `--share` arguments. The packaged `opencode.mcp.example.json` starts with no shares. To use it, adjust the executable path and add the chosen arguments as separate strings to its `command` array. No client registration is performed by Orbit.
+
+### Ask about disk usage
+
+Start with `orbit_volumes`. Use a returned `volume` exactly as shown. For example, if you shared `C:`, use `{"volume":"C:","path":"Users\\Example\\AppData"}` to browse that folder directly. When sharing a folder, `path` is relative to that folder or an absolute path inside it. The server looks up paths in the saved index. Changes since the scan won’t appear until you refresh.
+
+| Tool | What to ask |
+| --- | --- |
+| `orbit_volumes` | Which scans are shared? When did they finish and how many items were skipped? |
+| `orbit_browse` | Show the immediate contents of a folder by `path` or decimal `parent` ID. |
+| `orbit_largest` | Rank files and folders under `path`. Set `filesOnly: true` for files or `nonOverlapping: true` for disjoint immediate subfolders. |
+| `orbit_find` | Find a literal `query` such as `.vhdx` anywhere below `path`. |
+| `orbit_stale_folders` | Show folders under `path` whose most recent change was over `days` days ago. Age alone cannot prove they are unused. |
+| `orbit_file_types` | Sum file counts, logical sizes and disk usage by category, including video and virtual disks. Each indexed file counts once. |
+| `orbit_cleanup_candidates` | Group likely caches, dependencies, build outputs, temporary files, installers and virtual disks. Show the reason, confidence and review guidance for each candidate. |
+| `orbit_growth` | Compare logical folder sizes against the nearest recorded day. Check `baselineDate` and `currentDate` before drawing conclusions. |
+| `orbit_request_rescan` | Prepare a request for desktop review. No scan starts when an agent calls this tool. |
+
+**Reading results.** MCP ranks by `allocated` (space on disk) by default. Use `sortBy: "logical"` for file length (`bytes`). `minBytes` uses the chosen metric. Parent totals include descendants: avoid adding parents and children together. Windows can reserve space beyond a file’s length or store a large sparse file in very little space. Allocation is an estimate of disk usage, not a guarantee of recoverable space. Leave system files such as `pagefile.sys` under Windows management.
+
+**Review before acting.** A match describes a name, location or age in a saved scan. Confidence refers to the classification. Orbit flags likely installers after 90 days and marks virtual disks for low-confidence review. A disk may contain the only copy of a whole computer. Same-named disks may have different contents. Verify ownership, active use, backups and how to regenerate data before removing anything. Prefer the owning application’s cleanup or uninstall controls. Orbit has no deletion tool.
+
+Cleanup results count each candidate once. For example, when `node_modules` qualifies, its nested build folders don’t appear again. `groups` summarizes all matches across pages. Orbit avoids suggesting an entire folder if it contains an excluded path, a recognized system file, a virtual disk or a reparse point. It can still suggest individual items within the visible parts of that folder.
+
+**Rescans.** Have the agent show the exact `request` string. In Orbit, click the clipboard icon (**Review rescan request**) beside the Refresh menu. Paste the JSON and select **Review request**. Check the path and scan method before approving. Reject unexpected requests. The request is plain text, so anyone could compose one. It applies to a saved scan and can’t grant access, enable monitoring or bypass the native approval and UAC steps for Fast. A new scan updates the metadata visible to clients you already authorized.
+
+**Client upgrade:** In 0.3, list responses are objects containing `items`, `total` and `hasMore`. Scripts reading a bare array must switch to `items`. Growth keeps `changes` and includes the same paging metadata. Paged tools take `offset` and `limit` (default 100, maximum 500). When `hasMore` is true, add the number returned to `offset` and repeat. UTC dates and scan age accompany the existing numeric timestamps. Check `filtered`, `skipped` and `scanAge` when interpreting results. On filtered scans `skipped` is `null`: Orbit only records that count for the entire scan.
 
 **Preview limits:** This build is unsigned. Fast mode still needs testing across Windows versions, NTFS layouts and sustained monitoring workloads. Use Standard for routine evaluation.

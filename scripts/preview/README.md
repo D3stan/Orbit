@@ -16,7 +16,9 @@ The runner serves `desktop/dist` on a random port at `127.0.0.1`. Playwright inj
 
 The Settings checks run in additional pages of the same seeded browser. They cover the toolbar gear, `Ctrl+,`, Get started, and persistence and reset of the default map, inspector visibility and map height. A simulated Fast journal error (`scanError`) exercises recovery with a Standard scan. A local estimate must show a warning, disable comparison, monitoring and sharing, and allow a fresh Fast scan with `F5`. The Node tests also verify that a failed Fast scan preserves the previous index and emits no scan events.
 
-The MCP wizard checks start with no shares, then verify exact `--share O:` arguments for Standard and Fast indexes. Fast requires separate consent for `--include-elevated`; changing the selection clears that consent. The runner parses the OpenCode and Generic MCP JSON with and without `ORBIT_STORE_DIR` and compares each preview with the text sent to an in-page clipboard stub. It also checks manual selection when copying fails and verifies that a missing executable blocks generation. The Windows clipboard and client settings stay untouched.
+The MCP wizard checks start with no shares, then verify exact `--share O:` arguments for Standard and Fast indexes. Fast requires separate consent for `--include-elevated`; changing the selection or exclusions clears that consent. The runner checks OpenCode and Generic MCP JSON and Claude Code PowerShell commands with and without `ORBIT_STORE_DIR`. It checks invalid exclusions, quoting, the in-page clipboard stub, manual selection when copying fails and missing executables. The Windows clipboard and client settings stay untouched.
+
+Rescan checks use synthetic requests, including malformed JSON, unknown roots, changed timestamps, estimates and missing readers. They exercise cancellation during verification, simulated denial of elevation, and one approved Standard request. The bridge records the scan arguments without touching disk data.
 
 Screenshots default to `scripts/preview/screenshots/`. To choose a directory, pass an absolute path after `--`:
 

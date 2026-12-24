@@ -23,7 +23,9 @@ The CLI can scan folders and query the resulting index from the package director
 .\orbit-cli.exe find 'C:\Projects' .mov --files-only
 ```
 
-To ask an agent, open **Settings → MCP setup**, select the scans to share and generate a configuration for your client. **Nothing is shared by default.** The six read-only tools expose indexed metadata, including paths. Fast indexes require separate consent. [Set up MCP](docs/GUIDE.md#optional-mcp-access)
+To ask an agent, open **Settings → MCP setup**. Select the scans to share, exclude any private folders, and choose OpenCode, Claude Code or Generic MCP. **Nothing is shared by default.** Fast indexes require separate consent. [Set up MCP](docs/GUIDE.md#optional-mcp-access)
+
+Try asking: “Which folders under `C:\Projects` use the most space on disk? Count each subtree once. Show me build outputs and caches worth reviewing.” Orbit ranks by allocated size, explains why each candidate matched and leaves deletion decisions to you. [All nine tools and examples](docs/GUIDE.md#ask-about-disk-usage) · [How Windows measures space](docs/ALLOCATION.md)
 
 ## Build and test
 
