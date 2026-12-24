@@ -54,6 +54,8 @@ async function exercise(context, origin, indexed) {
     await confirmation.waitFor({ state: 'hidden' });
     await page.setViewportSize(compact);
     await drive.waitFor();
+    const capacity = page.getByRole('navigation', { name: 'Drives and folders' }).getByText(/GiB free of/);
+    assert.ok(await capacity.evaluate(element => element.scrollWidth <= element.clientWidth), 'Sidebar capacity truncated');
     await capture(page, 'overview-compact');
     await page.close();
     const unpaired = await context.newPage();

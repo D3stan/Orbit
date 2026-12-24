@@ -37,7 +37,7 @@ export default function Sidebar({ catalog: { drives, folders, scans }, volume, c
     </header>
     <nav aria-label="Drives and folders">
       <h3 className="section-title">Drives<button className="icon-button" title="Refresh locations" onClick={onRefresh}><RefreshCw /></button></h3>
-      {drives.map(drive => location(drive.volume, HardDrive, title(drive.volume, drive), `${bytes(drive.free)} free of ${bytes(drive.total)}`))}
+      {drives.map(drive => location(drive.volume, HardDrive, title(drive.volume, drive), `${bytes(drive.free, true)} free of ${bytes(drive.total, true)}`))}
       {!drives.length && <p className="no-drives">No drives found</p>}
       {folders.length > 0 && <h3 className="section-title">Smart locations</h3>}
       {folders.map(folder => location(folder.path, locationIcons[folder.name.toLowerCase()] ?? Folder, folder.name, folder.path))}
