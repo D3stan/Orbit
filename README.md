@@ -1,13 +1,51 @@
 # Orbit for Windows
 
-Orbit is a Windows disk usage explorer inspired by [Radix for macOS](https://github.com/colinvkim/Radix). It maps local drives and folders, searches indexed names, and compares folder sizes over time. **Orbit does not delete user files.** The review list saves selections for the current session only.
+Orbit shows which folders take up space on Windows and how they grow over time. Explore a sunburst, compare folders in a treemap, or ask an agent about a saved scan. Inspired by [Radix for macOS](https://github.com/colinvkim/Radix).
+
+![Orbit explores a 267 GiB sample scan, finds two video clips, selects one scan in MCP setup and shows an example agent reply.](docs/orbit.gif)
+
+*Orbit v2 with a fictional drive and an illustrative agent query. Scans leave your files untouched. Orbit stores its own local index and history.*
+
+## Get started with v2
+
+The [Rust, Tauri and React preview](v2/README.md) runs on Windows x64 with the WebView2 Runtime. It is **unsigned**. Build from a trusted checkout in a regular PowerShell session with the [build prerequisites](v2/README.md#build-from-source):
+
+```powershell
+.\v2\scripts\Publish.ps1 -Zip
+.\dist\Orbit-v2\orbit-desktop.exe
+```
+
+1. Press `Ctrl+O` to scan a local folder or select a drive and choose **Standard scan**. Check **Skipped** for inaccessible items. **Fast NTFS scan** is optional and requires separate administrator approval.
+2. Double-click a large folder to see what’s inside. Press `Ctrl+F`, choose **Entire scan**, and search for an extension like `.mov`. The review list bookmarks items for this session. Orbit has no file deletion command.
+3. Open the **Settings** gear (`Ctrl+,`) for the first-scan guide, default map, layout preferences and MCP setup. Use `F5` to refresh. Compare daily scans after scanning the same location on different UTC days.
+
+See [permissions and first-scan recovery](v2/README.md#first-scan), [benchmarks](v2/BENCHMARKS.md) and [how the scanner works](v2/CONTRACTS.md).
+
+## Ask an agent about disk usage
+
+**Sharing starts empty.** In **Settings → MCP setup**, choose only the saved scans your agent should see. Select **Generate configuration**, choose **OpenCode v2** or **Generic MCP**, and copy the entry into your client’s configuration. [Setup instructions and privacy details](v2/README.md#optional-mcp-access) explain the extra consent for Fast indexes.
+
+Try these prompts with a connected agent:
+
+> Use `orbit_volumes` to list the scans I shared. Which locations can you see?
+
+> On the shared studio drive, find the largest `.mov` files. Show their paths and sizes in GiB, then add up the files only.
+
+> Which folders grew the most over the past week? Give me the actual comparison dates and flag any missing history.
+
+For the demo drive, the second question uses `orbit_find` with `{"volume":"O:","query":".mov","filesOnly":true,"limit":10}`. The server also offers `orbit_browse`, `orbit_largest`, `orbit_stale_folders` and `orbit_growth`. It can query saved metadata only. File names and paths can still be sensitive and your client may send them to a model provider.
+
+## Versions
 
 | Version | Start here | Requirements |
 | --- | --- | --- |
 | [v2 preview](v2/README.md) · Rust, Tauri and React | `dist\Orbit-v2\orbit-desktop.exe` or `dist\Orbit-v2.zip` | Windows x64, WebView2 Runtime |
 | v1 · C# and WPF | `dist\Orbit\Orbit.exe` or `dist\Orbit.zip` | Windows x64, .NET 9 Desktop Runtime |
 
-The two versions have separate indexes, history and MCP settings. The v1 source is tagged `orbit-v1`. For the unsigned v2 preview, start with a Standard scan as a regular user. See the [v2 instructions](v2/README.md) for permissions, usage, building and testing, and [benchmarks](v2/BENCHMARKS.md) for the measurements and their limits. The rest of this page covers **v1**.
+The two versions use separate indexes, history and MCP settings. Build outputs are local. The original C# source is tagged [`orbit-v1`](https://github.com/D3stan/Orbit/tree/orbit-v1).
+
+<details>
+<summary>Legacy v1: setup, controls, MCP and build instructions</summary>
 
 ## Run and scan
 
@@ -67,3 +105,5 @@ dotnet run --project .\Bench -c Release -- 100000
 ```
 
 The tests exercise folder scans, index updates, queries, cancellation, and the MCP protocol using temporary data. Publishing creates `dist\Orbit\` and `dist\Orbit.zip`. Omit `-Zip` to publish only the directory.
+
+</details>

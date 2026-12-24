@@ -140,9 +140,14 @@ async function run() {
       errors.push(`Blocked non-preview request: ${route.request().url()}`);
       return route.abort();
     });
-    await exercise(context, server.origin, false);
-    await exercise(context, server.origin, true);
-    await checkSettings(context, server.origin, now, compact);
+    if (process.argv[3] === '--demo') {
+      const { render } = await import('./demo.mjs');
+      await render(context, server.origin, now, output);
+    } else {
+      await exercise(context, server.origin, false);
+      await exercise(context, server.origin, true);
+      await checkSettings(context, server.origin, now, compact);
+    }
   } finally {
     try {
       await context?.close();

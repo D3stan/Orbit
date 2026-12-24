@@ -13,3 +13,4 @@ v2/desktop/.vite/
 *.db-shm
 *.db
 *.log
+/brag-output*/
