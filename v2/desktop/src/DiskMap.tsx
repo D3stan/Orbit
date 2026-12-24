@@ -79,6 +79,10 @@ export default function DiskMap({ root, items, mode, selectedId, onSelect, onOpe
   const position = interaction && 'corner' in interaction ? interaction.corner : active && keyboardCorner(layout, active);
   const info = active && readout(active, tree.bytes);
 
+  useLayoutEffect(() => {
+    firstClick.current = null;
+    setInteraction(old => old && 'key' in old ? { key: root.id } : undefined);
+  }, [root.id, root.path]);
   useLayoutEffect(() => { paintMap(base.current!, layout, dpr); }, [layout, dpr]);
   useLayoutEffect(() => {
     paintHighlights(overlay.current!, layout, dpr, selected?.depth ? selected : undefined, active);

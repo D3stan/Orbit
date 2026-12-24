@@ -117,20 +117,22 @@ export function layoutMap(root: Branch, mode: MapMode, width: number, height: nu
   const chart = radial
     ? partition<Branch>().size([TAU, 1])(tree)
     : treemap<Branch>().size([width, height]).tile(treemapSquarify.ratio(1.15))
-      .paddingOuter(node => node.depth ? 2.5 : margin)
-      .paddingTop(node => node.depth ? 22 : margin)
-      .paddingInner(node => node.depth ? 1.4 : 2.5)(tree);
+      .paddingOuter(node => node.depth ? 3.25 : margin)
+      .paddingTop(node => node.depth ? 22 : margin)(tree);
 
   function visit(node: Node, parent: Region | null) {
     const { x0, x1, y0, y1, depth, data } = node;
-    const w = x1 - x0, h = y1 - y0;
-    if (!radial && (w < 0.5 || h < 0.5)) return;
+    // Apply gutters after squarification. A fixed inner padding can consume
+    // an entire narrow strip next to a disproportionately large sibling.
+    const inset = !depth || radial ? 0 : Math.min(depth === 1 ? 1.25 : 0.7, (x1 - x0) * 0.15, (y1 - y0) * 0.15);
+    const w = x1 - x0 - 2 * inset, h = y1 - y0 - 2 * inset;
+    if (!radial && (w <= 0 || h <= 0)) return;
     const shape: Arc | Tile = radial ? {
       kind: 'arc', start: x0, end: x1,
       inner: depth ? hole + (depth - 1) * step : 0,
       outer: hole + depth * step, gap: depth ? gap : 0,
     } : {
-      kind: 'tile', x: x0, y: y0, width: w, height: h, corner: Math.min(4, w * 0.16, h * 0.16),
+      kind: 'tile', x: x0 + inset, y: y0 + inset, width: w, height: h, corner: Math.min(4, w * 0.16, h * 0.16),
     };
     const nested = !!node.children && (radial ? depth < levels : !depth || (depth < 8 && w >= 52 && h >= 48));
     const region = {
