@@ -70,7 +70,10 @@ pub fn scan(
         "Fast scans require a drive root"
     );
     ensure!(
-        !fast || session.is_some(),
+        !fast
+            || session
+                .as_ref()
+                .is_some_and(|reader| reader.drive() == volume),
         "Approve a reader session before starting a fast scan"
     );
     let path = if volume.len() == 2 {
@@ -173,15 +176,7 @@ fn scan_ntfs(
     cancel: &AtomicBool,
     progress: &mut Progress<'_>,
 ) -> Result<()> {
-    let initialized: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='meta' AND type='table')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !force
-        && initialized
-        && let Some(from) = writer::checkpoint(db)?
-    {
+    if !force && let Some(from) = writer::checkpoint(db)? {
         progress("Reading change journal", 0);
         match delta(reader, from, cancel) {
             Ok((entries, deleted, to)) => {
