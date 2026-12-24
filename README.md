@@ -33,7 +33,7 @@ Try these prompts with a connected agent:
 
 > Which folders grew the most over the past week? Give me the actual comparison dates and flag any missing history.
 
-For the demo drive, the second question uses `orbit_find` with `{"volume":"O:","query":".mov","filesOnly":true,"limit":10}`. The server also offers `orbit_browse`, `orbit_largest`, `orbit_stale_folders` and `orbit_growth`. It can query saved metadata only. File names and paths can still be sensitive and your client may send them to a model provider.
+For the demo drive, the agent calls `orbit_find` with `{"volume":"O:","query":".mov"}`. This searches for a substring, so the agent checks that each match is a file whose name ends in `.mov` before adding its size. The server also offers `orbit_browse`, `orbit_largest`, `orbit_stale_folders` and `orbit_growth`. It can query saved metadata only. File names and paths can still be sensitive and your client may send them to a model provider.
 
 ## Versions
 

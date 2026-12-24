@@ -140,6 +140,10 @@ function Test-SharedVolume {
     $hits = @(Invoke-Orbit 'orbit_find' @{ volume = $volume; query = 'report'; beforeUtc = 1700000000; minBytes = 128; foldersOnly = $false })
     Assert-True ($hits.Count -eq 1 -and $hits[0].id -eq $children[0].id -and $hits[0].bytes -eq 8192 -and
         $hits[0].modifiedUtc -eq 1600000000) 'Wrong search result'
+    # Same call shape as the agent example in the README, on a synthetic index.
+    $matchesByName = @(Invoke-Orbit 'orbit_find' @{ volume = $volume; query = '.txt' })
+    $textFiles = @($matchesByName | Where-Object { !$_.isDirectory -and $_.name -like '*.txt' })
+    Assert-True ($textFiles.Count -eq 1 -and $textFiles[0].bytes -eq 64) 'Wrong extension search total'
     $stale = @(Invoke-Orbit 'orbit_stale_folders' @{ volume = $volume; days = 30; minBytes = 128; limit = 10 })
     Assert-True ($stale.Count -eq 1 -and $stale[0].id -eq $root[0].id) 'Expected only Archive to be stale'
     $growth = Invoke-Orbit 'orbit_growth' @{ volume = $volume; days = 7; limit = 10 }
