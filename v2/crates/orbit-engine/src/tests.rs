@@ -41,6 +41,7 @@ struct Mock {
     tree_races: usize,
     reread_race: bool,
     dirty: Vec<i64>,
+    slots: Option<Vec<JournalSlot>>,
     changes: Vec<NtfsEntry>,
     disconnected: bool,
     journal_transport_failed: bool,
@@ -61,6 +62,9 @@ impl Reader for Mock {
         }
         if let Some(reason) = &self.churn {
             return Err((*reason).into());
+        }
+        if let Some(slots) = &self.slots {
+            return Ok(slots.clone());
         }
         Ok(self
             .dirty
@@ -319,6 +323,67 @@ fn repeated_churn_saves_only_a_first_validated_tree_then_forces_a_clean_refresh(
         assert_eq!(reader.reads, 3);
         assert_eq!(writer::checkpoint(&db)?, Some(at(70)));
         assert!(!catalog::summary(&db)?.estimated);
+    }
+    Ok(())
+}
+
+#[test]
+fn unresolved_reuse_estimates_only_the_original_tree_and_never_replaces_a_scan() -> Result<()> {
+    let reused = JournalSlot {
+        id: 42,
+        first: 1,
+        last: 2,
+        directory: true,
+        last_directory: Some(true),
+        reused: true,
+        structural: true,
+        ..Default::default()
+    };
+    // Complete read finds no occupant at 42, despite the latest journal event.
+    // No speculative part of the change to 43 can enter the estimate either.
+    for existing in [false, true] {
+        for ambiguous in [false, true] {
+            let mut db = if existing {
+                seeded()?
+            } else {
+                Connection::open_in_memory()?
+            };
+            let mut reader = Mock {
+                cursors: [10, 20, 20, 20, 20, 30, 40, 40, 40, 40, 50].map(at).into(),
+                dirty: vec![42, 43],
+                slots: Some(vec![
+                    JournalSlot {
+                        ambiguous,
+                        ..reused
+                    },
+                    JournalSlot {
+                        id: 43,
+                        first: 1,
+                        last: 1,
+                        ..Default::default()
+                    },
+                ]),
+                changes: vec![record(43, 900)],
+                ..Default::default()
+            };
+            let result = run(&mut db, &mut reader, true);
+            assert_eq!(reader.reads, 2);
+            assert_eq!(writer::checkpoint(&db)?, existing.then_some(at(10)));
+            if existing || ambiguous {
+                assert!(result.is_err());
+                if !existing {
+                    assert!(catalog::summary(&db).is_err());
+                    continue;
+                }
+            } else {
+                result?;
+                assert_eq!(reader.windows.len(), 6);
+            }
+            let summary = catalog::summary(&db)?;
+            assert_eq!(summary.estimated, !existing);
+            assert_eq!(summary.bytes, 40);
+            assert_eq!(catalog::get(&db, 43)?.bytes, 10);
+        }
     }
     Ok(())
 }
