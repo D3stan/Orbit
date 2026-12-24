@@ -11,20 +11,23 @@ use windows_sys::Win32::System::Ioctl::{
     USN_JOURNAL_DATA_V2,
 };
 
-use self::{parse::State, volume::Volume};
+use self::parse::State;
+#[cfg(windows)]
+use crate::Session as Volume;
 
 mod parse;
 #[cfg(test)]
 mod tests;
-mod volume;
 
 const MAX_INTERVAL: i64 = 256 * 1024 * 1024;
 const MAX_IDS: usize = 100_000;
 
 /// Capture the next USN and its volume and journal identities without creating a journal.
 pub fn capture(drive: &str) -> Result<Cursor> {
-    let mut volume = Volume::open(drive)?;
-    Ok(query(&mut volume, &AtomicBool::new(false))?.current)
+    #[cfg(windows)]
+    return Volume::open(drive)?.capture(&AtomicBool::new(false));
+    #[cfg(not(windows))]
+    anyhow::bail!("Expected a Windows drive letter: {drive}");
 }
 
 /// Return sorted, distinct 48-bit MFT slots changed in `[from.next_usn, to.next_usn)`.
@@ -33,8 +36,33 @@ pub fn capture(drive: &str) -> Result<Cursor> {
 pub fn changed(drive: &str, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
     check_cancel(cancel)?;
     check_interval(from, to)?;
-    let mut volume = Volume::open(drive)?;
-    collect(&mut volume, from, to, cancel)
+    #[cfg(windows)]
+    return collect(&mut Volume::open(drive)?, from, to, cancel);
+    #[cfg(not(windows))]
+    anyhow::bail!("Expected a Windows drive letter: {drive}");
+}
+
+#[cfg(windows)]
+impl Volume {
+    pub fn capture(&mut self, cancel: &AtomicBool) -> Result<Cursor> {
+        Ok(query(self, cancel)?.current)
+    }
+
+    pub fn changed(&mut self, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
+        check_cancel(cancel)?;
+        check_interval(from, to)?;
+        collect(self, from, to, cancel)
+    }
+}
+
+#[cfg(windows)]
+impl Device for Volume {
+    fn control<'a>(&mut self, code: u32, input: &[u8], output: &'a mut [u8]) -> Result<&'a [u8]> {
+        let len = self.ioctl(code, input, output)?;
+        output
+            .get(..len)
+            .ok_or_else(|| anyhow::anyhow!("Invalid NTFS response length"))
+    }
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {

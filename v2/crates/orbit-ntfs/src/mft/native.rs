@@ -4,7 +4,7 @@ use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
@@ -12,16 +12,64 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use super::volume::Device;
 
-pub(super) struct VolumeHandle(File);
+pub struct VolumeHandle(File);
+
+// A volume GUID path is returned with a trailing backslash for the mount point.
+// CreateFile must receive the device path without that last backslash.
+fn device_path(mount: &str) -> Result<&str> {
+    let path = mount.strip_suffix('\\').unwrap_or(mount);
+    let guid = path
+        .strip_prefix(r"\\?\Volume{")
+        .and_then(|s| s.strip_suffix('}'))
+        .context("Expected a Windows volume GUID path")?;
+    ensure!(
+        guid.len() == 36
+            && guid.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            }),
+        "Invalid volume GUID"
+    );
+    Ok(path)
+}
 
 impl VolumeHandle {
-    pub(super) fn open(drive: &str) -> Result<Self> {
+    pub fn open_volume(mount: &str) -> Result<Self> {
+        Self::open_device(device_path(mount)?)
+    }
+
+    pub(crate) fn open(drive: &str) -> Result<Self> {
+        ensure!(
+            matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()),
+            "Expected a Windows drive letter such as C:"
+        );
+        Self::open_device(&format!(r"\\.\{drive}"))
+    }
+
+    fn open_device(path: &str) -> Result<Self> {
         let file = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(format!(r"\\.\{drive}"))
-            .with_context(|| format!("Cannot open {drive} for read-only NTFS access"))?;
+            .open(path)
+            .context("Cannot open this volume for read-only NTFS access")?;
         Ok(Self(file))
+    }
+}
+
+#[test]
+fn volume_session_accepts_only_a_guid_device() {
+    let valid = r"\\?\Volume{01234567-89ab-cdef-0123-456789ABCDEF}";
+    assert_eq!(device_path(&format!(r"{valid}\")).unwrap(), valid);
+    assert_eq!(device_path(valid).unwrap(), valid);
+    for path in [
+        r"C:",
+        r"\\.\C:",
+        r"\\?\GLOBALROOT",
+        r"\\?\Volume{a}\",
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789ABCDE/}",
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789ABCDEF}\folder",
+    ] {
+        assert!(device_path(path).is_err());
     }
 }
 

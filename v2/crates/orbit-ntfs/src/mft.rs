@@ -2,7 +2,7 @@
 //! sequence in a file reference is used to detect reuse, never as part of an ID.
 
 #[cfg(windows)]
-mod native;
+pub(crate) mod native;
 mod record;
 mod runs;
 #[cfg(test)]
@@ -15,6 +15,30 @@ use anyhow::{Context, Result, ensure};
 use orbit_core::Entry;
 
 use volume::{Device, Volume};
+
+#[cfg(windows)]
+impl crate::Session {
+    pub fn read(
+        &mut self,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(Entry) -> Result<()>,
+    ) -> Result<()> {
+        Volume::new(self, cancel)?.read(emit)
+    }
+
+    pub fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>> {
+        check_cancel(cancel)?;
+        ensure!(
+            ids.iter().all(|id| (0..=ID_MASK).contains(id)),
+            "Invalid NTFS record number"
+        );
+        Volume::new(self, cancel)?.read_many(ids)
+    }
+
+    pub(crate) fn ioctl(&mut self, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize> {
+        Device::control(self, code, input, output)
+    }
+}
 
 const ID_MASK: i64 = 0x0000_ffff_ffff_ffff;
 const STANDARD_INFO: u32 = 0x10;
