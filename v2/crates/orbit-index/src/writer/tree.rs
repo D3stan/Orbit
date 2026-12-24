@@ -307,14 +307,14 @@ fn recalculate(
                 // remains. Never infer that an unseen subtree was deleted.
                 ensure!(
                     id != ROOT && !children.exists([id])?,
-                    "Missing parent directory {id}"
+                    "Missing parent directory in the index"
                 );
                 removed.push(id);
                 break;
             };
             ensure!(
                 (id == ROOT) == (parent == 0),
-                "Invalid parent for directory {id}"
+                "Invalid parent for an indexed directory"
             );
             let folder = tree.0.entry(id).or_default();
             folder.parent = Some(parent);

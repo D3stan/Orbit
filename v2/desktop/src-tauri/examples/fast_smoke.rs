@@ -96,8 +96,18 @@ fn scan(dir: &Path) -> Result<()> {
         return Ok(());
     }
     ensure!(checkpoint.is_some(), "Missing reconciled checkpoint");
+    let generations_ok: bool = db.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM nodes n LEFT JOIN ntfs_directories d ON d.id=n.id
+            WHERE n.dir=1 AND d.id IS NULL
+         ) AND (SELECT count(*) FROM ntfs_directories)=(SELECT count(*) FROM nodes WHERE dir=1)",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(generations_ok, "Incomplete directory generation table");
     let history_ok: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM history WHERE id=5 AND bytes=?1)",
+        "SELECT EXISTS(SELECT 1 FROM history h JOIN ntfs_directories d USING(id)
+         WHERE h.id=5 AND h.bytes=?1 AND h.sequence=d.sequence)",
         [summary.bytes],
         |row| row.get(0),
     )?;
