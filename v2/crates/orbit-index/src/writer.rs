@@ -42,9 +42,9 @@ const INDEXES: &str = "
     CREATE INDEX nodes_bytes ON nodes(bytes DESC);
     CREATE INDEX nodes_history ON nodes(parent,id,bytes,name) WHERE dir=1 AND bytes>=1048576;";
 
-const INSERT: &str =
-    "INSERT INTO nodes(id,parent,name,dir,size,allocated,modified,reparse,bytes,disk,latest,files)
-                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?5,?6,?7,1-?4)";
+const NODE_VALUES: &str =
+    "INTO nodes(id,parent,name,dir,size,allocated,modified,reparse,bytes,disk,latest,files)
+     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?5,?6,?7,1-?4)";
 
 /// Return the journal position of the last committed scan, if available.
 pub fn checkpoint(db: &Connection) -> Result<Option<Cursor>> {
@@ -58,21 +58,21 @@ pub fn checkpoint(db: &Connection) -> Result<Option<Cursor>> {
     if !exists {
         return Ok(None);
     }
-    let cursor = db
+    let row = db
         .query_row("SELECT journal,usn,serial FROM meta LIMIT 1", [], |row| {
             let journal: Option<String> = row.get(0)?;
             let usn: Option<i64> = row.get(1)?;
             let serial: Option<String> = row.get(2)?;
-            Ok((|| {
-                Some(Cursor {
-                    journal_id: journal?.parse().ok()?,
-                    next_usn: usn.filter(|&n| n >= 0)?,
-                    serial: serial?.parse().ok()?,
-                })
-            })())
+            Ok((journal, usn, serial))
         })
         .optional()?;
-    Ok(cursor.flatten())
+    Ok(row.and_then(|(journal, usn, serial)| {
+        Some(Cursor {
+            journal_id: journal?.parse().ok()?,
+            next_usn: usn.filter(|&n| n >= 0)?,
+            serial: serial?.parse().ok()?,
+        })
+    }))
 }
 
 /// Replace the index in one transaction, retaining compatible daily snapshots.
@@ -94,6 +94,85 @@ pub fn replace(
     })
 }
 
+/// Publish a live NTFS traversal and one bounded journal replay together.
+/// The caller bounds/reads the interval, and neither closure needs a database.
+pub fn reconcile(
+    db: &mut Connection,
+    volume: &str,
+    start: Cursor,
+    cancel: &AtomicBool,
+    produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<i64>,
+    catch_up: impl FnOnce() -> Result<(Vec<Entry>, Vec<i64>, Cursor)>,
+) -> Result<()> {
+    write(db, cancel, |tx| {
+        ensure!(start.next_usn >= 0, "Invalid journal position");
+        let (skipped, incomplete) = load(tx, cancel, produce)?;
+        // Index creation can take longer than the MFT traversal. Capture the
+        // end position after it, and never chase subsequent writes in a loop.
+        tx.execute_batch(INDEXES)?;
+        check(cancel)?;
+        let (changed, deleted, end) = catch_up()?;
+        check(cancel)?;
+        validate_interval(start, end)?;
+        // A parent missing during enumeration may arrive in this batch. Every
+        // surviving edge must be valid before publishing the final checkpoint.
+        tree::apply(tx, &changed, &deleted, incomplete, cancel)?;
+        publish(tx, volume, Some(end), skipped)
+    })
+}
+
+/// Apply one journal batch against the previous NTFS checkpoint. Even an
+/// unchanged journal gets a fresh snapshot on the first scan of a UTC day.
+pub fn update(
+    db: &mut Connection,
+    changed: &[Entry],
+    deleted: &[i64],
+    cursor: Cursor,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    write(db, cancel, |tx| {
+        let before = checkpoint(tx)?.context("Missing NTFS checkpoint")?;
+        validate_interval(before, cursor)?;
+        let volume: String = tx.query_row("SELECT root FROM meta", [], |r| r.get(0))?;
+        let affected = tree::apply(tx, changed, deleted, Vec::new(), cancel)?;
+        let scanned = now()?;
+        let day = scanned / 86400;
+        let today: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history WHERE day=?1 AND id=5)",
+            [day],
+            |r| r.get(0),
+        )?;
+        // Avoid creating USN activity on the indexed drive if nothing changed.
+        if today && before == cursor && changed.is_empty() && deleted.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            tx.execute(
+                "UPDATE meta SET scanned=?1,usn=?2",
+                [scanned, cursor.next_usn]
+            )? == 1,
+            "Invalid index metadata"
+        );
+        if today {
+            history::refresh(tx, &volume, day, affected, cancel)
+        } else {
+            history::snapshot(tx, &volume, day)
+        }
+    })
+}
+
+fn validate_interval(start: Cursor, end: Cursor) -> Result<()> {
+    ensure!(
+        start.serial == end.serial && start.journal_id == end.journal_id,
+        "Volume or journal changed; a new baseline is required"
+    );
+    ensure!(
+        start.next_usn >= 0 && start.next_usn <= end.next_usn,
+        "Invalid journal interval"
+    );
+    Ok(())
+}
+
 fn load(
     db: &Connection,
     cancel: &AtomicBool,
@@ -101,7 +180,7 @@ fn load(
 ) -> Result<(i64, Vec<i64>)> {
     db.execute_batch(REPLACE_NODES)?;
     let mut tree = tree::Tree::default();
-    let mut insert = db.prepare(INSERT)?;
+    let mut insert = db.prepare(&format!("INSERT {NODE_VALUES}"))?;
     // A producer must propagate errors. Poison the stream even if it swallows
     // one, since SQLite can automatically roll back on a write failure.
     let mut failed = false;
@@ -156,10 +235,14 @@ fn publish(db: &Connection, volume: &str, cursor: Option<Cursor>, skipped: i64) 
     let scanned = now()?;
     let serial = cursor.map(|c| c.serial.to_string());
     // A reassigned drive letter or a scan-mode change starts new history.
-    db.execute(
-        "DELETE FROM history WHERE EXISTS (SELECT 1 FROM meta WHERE root<>?1 OR serial IS NOT ?2)",
+    let incompatible: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE root<>?1 OR serial IS NOT ?2)",
         params![volume, serial],
+        |r| r.get(0),
     )?;
+    if incompatible {
+        db.execute("DELETE FROM history", [])?;
+    }
     db.execute("DELETE FROM meta", [])?;
     db.execute(
         "INSERT INTO meta(root,scanned,skipped,journal,usn,serial) VALUES(?1,?2,?3,?4,?5,?6)",

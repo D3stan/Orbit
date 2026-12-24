@@ -1,7 +1,10 @@
-use super::{Connection, Entry, ROOT, Result, check};
+use super::{Connection, Entry, NODE_VALUES, ROOT, Result, check, put};
 use anyhow::{Context, ensure};
-use rusqlite::params;
-use std::{collections::HashMap, sync::atomic::AtomicBool};
+use rusqlite::{OptionalExtension, params};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::AtomicBool,
+};
 
 #[derive(Clone, Copy)]
 struct Totals {
@@ -135,4 +138,174 @@ impl Tree {
         }
         Ok(incomplete)
     }
+}
+
+pub(super) struct Affected {
+    pub order: Vec<i64>,
+    pub removed: Vec<i64>,
+    pub moved: Vec<i64>,
+}
+
+/// Stage all mutations before resolving parents. A child can move out of a
+/// deleted directory, or into a new parent later in the same journal batch.
+pub(super) fn apply(
+    db: &Connection,
+    changed: &[Entry],
+    deleted: &[i64],
+    incomplete: Vec<i64>,
+    cancel: &AtomicBool,
+) -> Result<Affected> {
+    let mut seeds: HashSet<i64> = incomplete.into_iter().collect();
+    let mut moved = HashSet::new();
+    let mut old = db.prepare(
+        "SELECT parent,dir,CASE WHEN dir=1 AND bytes>=1048576 THEN name END FROM nodes WHERE id=?1",
+    )?;
+    let mut remove = db.prepare("DELETE FROM nodes WHERE id=?1")?;
+    let mut insert = db.prepare(&format!("INSERT OR REPLACE {NODE_VALUES}"))?;
+    let deletes = deleted.iter().map(|&id| (id, None));
+    let changes = changed.iter().map(|e| (e.id, Some(e)));
+    for (id, current) in deletes.chain(changes) {
+        check(cancel)?;
+        ensure!(
+            id != ROOT || current.is_some(),
+            "Cannot delete the root directory"
+        );
+        if let Some((parent, dir, name)) = old
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .optional()?
+        {
+            if id != ROOT {
+                seeds.insert(parent);
+            }
+            if dir {
+                seeds.insert(id);
+                // Only an already qualifying directory can have untouched
+                // descendants whose saved paths also need to be rewritten.
+                if let Some(name) = name
+                    && id != ROOT
+                    && current
+                        .is_none_or(|e| !e.is_directory || e.parent_id != parent || e.name != name)
+                {
+                    moved.insert(id);
+                }
+            }
+        }
+        if let Some(entry) = current {
+            put(&mut insert, entry)?;
+            if id != ROOT {
+                seeds.insert(entry.parent_id);
+            }
+            if entry.is_directory {
+                seeds.insert(id);
+            }
+        } else {
+            remove.execute([id])?;
+        }
+    }
+    recalculate(db, seeds, moved, cancel)
+}
+
+fn recalculate(
+    db: &Connection,
+    seeds: HashSet<i64>,
+    mut moved: HashSet<i64>,
+    cancel: &AtomicBool,
+) -> Result<Affected> {
+    let mut tree = Tree::default();
+    let mut removed = Vec::new();
+    let mut lookup =
+        db.prepare("SELECT parent,size,allocated,modified FROM nodes WHERE id=?1 AND dir=1")?;
+    let mut children = db.prepare("SELECT 1 FROM nodes WHERE parent=?1 LIMIT 1")?;
+    for mut id in seeds {
+        loop {
+            check(cancel)?;
+            if tree.0.get(&id).is_some_and(|f| f.parent.is_some()) {
+                break;
+            }
+            let parent = lookup
+                .query_row([id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        Totals {
+                            bytes: r.get(1)?,
+                            disk: r.get(2)?,
+                            latest: r.get(3)?,
+                            files: 0,
+                        },
+                    ))
+                })
+                .optional()?;
+            let Some((parent, own)) = parent else {
+                // Deleted or converted to a file is fine only if no child
+                // remains. Never infer that an unseen subtree was deleted.
+                ensure!(
+                    id != ROOT && !children.exists([id])?,
+                    "Missing parent directory {id}"
+                );
+                removed.push(id);
+                break;
+            };
+            ensure!(
+                (id == ROOT) == (parent == 0),
+                "Invalid parent for directory {id}"
+            );
+            let folder = tree.0.entry(id).or_default();
+            folder.parent = Some(parent);
+            folder.totals = own;
+            if id == ROOT {
+                break;
+            }
+            tree.0.entry(parent).or_default().pending += 1;
+            id = parent;
+        }
+    }
+
+    // Only scan children of dirty directories, using the covering index. Keep
+    // the final addition in Rust: SQLite's integer '+' can promote to REAL.
+    let order = tree.bottom_up(cancel)?;
+    let mut aggregate = db.prepare(
+        "SELECT coalesce(sum(bytes),0),coalesce(sum(disk),0),max(latest),coalesce(sum(files),0)
+         FROM nodes INDEXED BY nodes_parent WHERE parent=?1",
+    )?;
+    let mut store = db.prepare(STORE)?;
+    for &id in &order {
+        check(cancel)?;
+        let mut t = tree.0[&id].totals;
+        t.add(aggregate.query_row([id], |r| {
+            Ok(Totals {
+                bytes: r.get(0)?,
+                disk: r.get(1)?,
+                latest: r.get::<_, Option<i64>>(2)?.unwrap_or(i64::MIN),
+                files: r.get(3)?,
+            })
+        })?)?;
+        store.execute(params![t.bytes, t.disk, t.latest, t.files, id])?;
+    }
+
+    // A nested rename only needs one recursive walk, from its outermost move.
+    let mut subtrees = Vec::new();
+    if !moved.is_empty() {
+        for &id in order.iter().rev() {
+            check(cancel)?;
+            if tree.0[&id]
+                .parent
+                .is_some_and(|parent| moved.contains(&parent))
+            {
+                moved.insert(id);
+            } else if moved.contains(&id) {
+                subtrees.push(id);
+            }
+        }
+    }
+    Ok(Affected {
+        order,
+        removed,
+        moved: subtrees,
+    })
 }

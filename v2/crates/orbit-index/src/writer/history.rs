@@ -1,5 +1,6 @@
-use super::{Connection, Result};
+use super::{Connection, Result, check, tree::Affected};
 use rusqlite::params;
+use std::sync::atomic::AtomicBool;
 
 fn root_path(volume: &str) -> String {
     if volume.len() == 2 && volume.ends_with(':') {
@@ -24,5 +25,50 @@ pub(super) fn snapshot(db: &Connection, volume: &str, day: i64) -> Result<()> {
         INSERT INTO history(day,id,path,bytes) SELECT ?1,id,path,bytes FROM folders",
         params![day, root_path(volume)],
     )?;
+    Ok(())
+}
+
+pub(super) fn refresh(
+    db: &Connection,
+    volume: &str,
+    day: i64,
+    affected: Affected,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let path = root_path(volume);
+    let mut remove = db.prepare("DELETE FROM history WHERE day=?1 AND id=?2")?;
+    for id in affected.removed {
+        check(cancel)?;
+        remove.execute([day, id])?;
+    }
+    let mut insert = db.prepare(
+        r"INSERT INTO history(day,id,path,bytes)
+          SELECT ?1,n.id,CASE WHEN n.id=5 THEN ?3 ELSE rtrim(p.path,'\') || '\' || n.name END,n.bytes
+          FROM nodes n LEFT JOIN history p ON p.day=?1 AND p.id=n.parent
+          WHERE n.id=?2 AND (n.id=5 OR n.bytes>=1048576)",
+    )?;
+    // A newly qualifying child needs its parent's updated history row first.
+    for id in affected.order.into_iter().rev() {
+        check(cancel)?;
+        remove.execute([day, id])?;
+        insert.execute(params![day, id, path])?;
+    }
+    if !affected.moved.is_empty() {
+        let mut repath = db.prepare(
+            r"WITH RECURSIVE folders(id,path,bytes) AS (
+                SELECT id,path,bytes FROM history WHERE day=?1 AND id=?2
+                UNION ALL
+                SELECT n.id,rtrim(f.path,'\') || '\' || n.name,n.bytes
+                FROM folders f CROSS JOIN nodes n INDEXED BY nodes_history ON n.parent=f.id
+                WHERE n.dir=1 AND n.bytes>=1048576 AND n.id<>5
+            )
+            INSERT OR REPLACE INTO history(day,id,path,bytes)
+            SELECT ?1,id,path,bytes FROM folders WHERE id<>?2",
+        )?;
+        for id in affected.moved {
+            check(cancel)?;
+            repath.execute([day, id])?;
+        }
+    }
     Ok(())
 }

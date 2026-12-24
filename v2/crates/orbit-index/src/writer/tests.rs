@@ -7,6 +7,10 @@ const CURSOR: Cursor = Cursor {
     serial: u64::MAX - 1,
 };
 const MIB: i64 = 1 << 20;
+const NEXT: Cursor = Cursor {
+    next_usn: 100,
+    ..CURSOR
+};
 static RUN: AtomicBool = AtomicBool::new(false);
 
 fn file(id: i64, parent_id: i64, size: i64) -> Entry {
@@ -144,5 +148,221 @@ fn rejects_malformed_streams_and_unknown_schema() -> Result<()> {
     assert!(replace(&mut db, "Z:", None, &RUN, |_| panic!("should not run")).is_err());
     assert!(checkpoint(&db).is_err());
     assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+    Ok(())
+}
+
+#[test]
+fn updates_both_sides_of_moves_and_repaths_unchanged_descendants() -> Result<()> {
+    let mut db = seed()?;
+    update(&mut db, &[dir(10, 11, "renamed")], &[], NEXT, &RUN)?;
+    assert_eq!(checkpoint(&db)?, Some(NEXT));
+    assert_eq!(totals(&db, 11)?, (MIB, 4096, 123, 1));
+    assert_eq!(path(&db, 12)?.as_deref(), Some(r"Z:\B\renamed\nested"));
+    assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+
+    // Move a surviving child to a new parent (listed later), deleting its
+    // former parent. The unchanged leaf still counts, and its old path goes.
+    update(
+        &mut db,
+        &[dir(12, 13, "nested"), dir(13, ROOT, "destination")],
+        &[10],
+        NEXT,
+        &RUN,
+    )?;
+    assert_eq!(totals(&db, 11)?, (0, 0, -10, 0));
+    assert_eq!(totals(&db, 13)?, (MIB, 4096, 123, 1));
+    assert_eq!(path(&db, 12)?.as_deref(), Some(r"Z:\destination\nested"));
+    assert_eq!(path(&db, 10)?, None);
+    assert_eq!(path(&db, 11)?, None);
+
+    // Shrinking a file can both drop folders below the threshold and reduce
+    // the newest modification time on each ancestor.
+    let small = Entry {
+        modified_utc: -5,
+        allocated: 7,
+        ..file(20, 12, MIB - 1)
+    };
+    update(&mut db, &[small], &[0], NEXT, &RUN)?;
+    assert_eq!(totals(&db, ROOT)?, (MIB - 1, 7, -5, 1));
+    assert_eq!(path(&db, 13)?, None);
+    assert_eq!(path(&db, 12)?, None);
+    assert_eq!(path(&db, ROOT)?.as_deref(), Some(r"Z:\"));
+    update(&mut db, &[], &[13, 20, 12], NEXT, &RUN)?;
+    assert_eq!(totals(&db, ROOT)?, (0, 0, -10, 0));
+    assert_eq!(
+        db.query_row("SELECT skipped FROM meta", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_updates_leave_old_tree_and_checkpoint_intact() -> Result<()> {
+    let mut db = seed()?;
+    for (changed, deleted) in [
+        (vec![dir(12, 404, "orphan")], vec![]),
+        (vec![dir(10, 12, "cycle")], vec![]),
+        (vec![file(10, ROOT, 4)], vec![]),
+        (vec![file(20, 0, 4)], vec![]),
+        (vec![file(20, ROOT, i64::MAX)], vec![]),
+        (
+            vec![Entry {
+                size: i64::MAX,
+                ..dir(12, 10, "huge")
+            }],
+            vec![],
+        ),
+        (vec![], vec![10]),
+        (vec![], vec![ROOT]),
+    ] {
+        assert!(update(&mut db, &changed, &deleted, NEXT, &RUN).is_err());
+        assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+        assert_eq!(path(&db, 12)?.as_deref(), Some(r"Z:\A\nested"));
+        assert_eq!(checkpoint(&db)?, Some(CURSOR));
+    }
+    for bad in [
+        Cursor { serial: 1, ..NEXT },
+        Cursor {
+            journal_id: 1,
+            ..NEXT
+        },
+        Cursor {
+            next_usn: 0,
+            ..NEXT
+        },
+    ] {
+        assert!(update(&mut db, &[], &[], bad, &RUN).is_err());
+        assert_eq!(checkpoint(&db)?, Some(CURSOR));
+    }
+    Ok(())
+}
+
+#[test]
+fn takes_daily_snapshots_expires_old_rows_and_resets_reassigned_drives() -> Result<()> {
+    let mut db = seed()?;
+    db.execute("UPDATE history SET day=day-1", [])?;
+    db.execute(
+        "INSERT INTO history SELECT day-34,id,path,bytes FROM history",
+        [],
+    )?;
+    update(&mut db, &[], &[], CURSOR, &RUN)?;
+    let days = |db: &Connection| {
+        db.query_row(
+            "SELECT count(DISTINCT day),max(day)-min(day) FROM history",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+    };
+    assert_eq!(days(&db)?, (2, 1));
+    let written = db.total_changes();
+    update(&mut db, &[], &[], CURSOR, &RUN)?;
+    assert_eq!(db.total_changes(), written);
+
+    replace(
+        &mut db,
+        "Z:",
+        Some(Cursor {
+            serial: 1,
+            ..CURSOR
+        }),
+        &RUN,
+        |emit| {
+            emit(dir(ROOT, 0, "."))?;
+            Ok(0)
+        },
+    )?;
+    assert_eq!(days(&db)?, (1, 0));
+    assert_eq!(path(&db, 12)?, None);
+    db.execute("UPDATE history SET day=day-1", [])?;
+    replace(&mut db, "Z:", None, &RUN, |emit| {
+        emit(dir(ROOT, 0, "."))?;
+        Ok(0)
+    })?;
+    assert_eq!(days(&db)?, (1, 0));
+    assert_eq!(checkpoint(&db)?, None);
+    Ok(())
+}
+
+#[test]
+fn replay_repairs_missing_parent_and_only_final_tree_is_visible() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("synthetic.sqlite");
+    let mut db = Connection::open(&path)?;
+    db.execute_batch("PRAGMA journal_mode=WAL;")?;
+    replace(&mut db, "Z:", Some(CURSOR), &RUN, |emit| {
+        emit(dir(ROOT, 0, "."))?;
+        Ok(0)
+    })?;
+    let reader = Connection::open(&path)?;
+    reconcile(
+        &mut db,
+        "Z:",
+        CURSOR,
+        &RUN,
+        |emit| {
+            emit(dir(ROOT, 0, "."))?;
+            emit(dir(13, 404, "previously orphaned"))?;
+            emit(file(14, 13, MIB))?;
+            emit(file(15, 405, 8))?;
+            Ok(3)
+        },
+        || {
+            assert_eq!(checkpoint(&reader)?, Some(CURSOR));
+            assert_eq!(totals(&reader, ROOT)?, (0, 0, -10, 0));
+            Ok((vec![dir(404, ROOT, "found")], vec![15], NEXT))
+        },
+    )?;
+    assert_eq!(totals(&reader, ROOT)?, (MIB, 4096, 123, 1));
+    assert_eq!(checkpoint(&reader)?, Some(NEXT));
+    assert_eq!(
+        reader.query_row("SELECT skipped FROM meta", [], |r| r.get::<_, i64>(0))?,
+        3
+    );
+    assert_eq!(
+        reader.query_row("SELECT path FROM history WHERE id=13", [], |r| r
+            .get::<_, String>(0))?,
+        r"Z:\found\previously orphaned"
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_replay_never_publishes_an_intermediate_baseline() -> Result<()> {
+    let mut db = seed()?;
+    for case in 0..5 {
+        let cancel = AtomicBool::new(false);
+        let result = reconcile(
+            &mut db,
+            "Z:",
+            CURSOR,
+            &cancel,
+            |emit| {
+                emit(dir(ROOT, 0, "."))?;
+                emit(file(100, if case == 0 { 404 } else { ROOT }, 5))?;
+                Ok(0)
+            },
+            || match case {
+                1 => bail!("journal wrapped"),
+                2 => Ok((
+                    vec![],
+                    vec![],
+                    Cursor {
+                        journal_id: 0,
+                        ..NEXT
+                    },
+                )),
+                3 => {
+                    cancel.store(true, Ordering::Relaxed);
+                    Ok((vec![], vec![], NEXT))
+                }
+                4 => Ok((vec![file(101, 404, 3)], vec![], NEXT)),
+                _ => Ok((vec![], vec![], NEXT)),
+            },
+        );
+        assert!(result.is_err(), "case {case} unexpectedly published");
+        assert_eq!(checkpoint(&db)?, Some(CURSOR));
+        assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+        assert_eq!(path(&db, 12)?.as_deref(), Some(r"Z:\A\nested"));
+    }
     Ok(())
 }
