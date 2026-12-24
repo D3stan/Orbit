@@ -107,7 +107,7 @@ function configuration(client: Client, setup: McpSetup, selected: Summary[], con
   }
   const env = setup.indexDir ? { ORBIT_V2_INDEX_DIR: setup.indexDir } : undefined;
   const config = client === 'OpenCode v2'
-    ? { mcp: { servers: { orbit: { type: 'local', protocol: 'legacy', command: [setup.executable, ...args], environment: env } } } }
+    ? { $schema: 'https://opencode.ai/config.json', mcp: { servers: { orbit: { type: 'local', protocol: 'legacy', command: [setup.executable, ...args], environment: env } } } }
     : { mcpServers: { orbit: { command: setup.executable, args, env } } };
   return JSON.stringify(config, null, 2);
 }
@@ -178,9 +178,9 @@ function McpWizard({ scans }: { scans: Summary[] }) {
       </div>
       <ConfigPreview key={json} json={json} />
       <div>
-        <strong>Restart the client and ask your agent</strong>
+        <strong>Save the configuration and ask your agent</strong>
         <p className="agent-prompt">Use Orbit’s orbit_volumes tool to list the scans you can access.</p>
-        <p>{selected.length ? 'Check that only the selected locations appear.' : 'With no locations selected, expect an empty list.'} To revoke access, remove the Orbit entry and restart the client.</p>
+        <p>{selected.length ? 'Check that only the selected locations appear.' : 'With no locations selected, expect an empty list.'} To revoke access, remove the Orbit entry. {client === 'OpenCode v2' ? <>OpenCode reloads settings on save. Check the connection with <code>opencode mcp list</code>.</> : 'Reload your client’s configuration after changes.'}</p>
       </div>
       <div className="settings-actions"><button className="action" onClick={() => setPreview(false)}><ChevronLeft size={15} />Back to scans</button></div>
     </>;

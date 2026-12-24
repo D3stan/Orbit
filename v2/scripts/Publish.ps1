@@ -10,11 +10,14 @@ Reuse the dependencies already installed in v2\desktop. Still rebuilds the UI.
 .PARAMETER Zip
 Also write dist\Orbit-v2.zip. Adjust the sample MCP command if extracting
 somewhere other than C:\Orbit-v2.
+.PARAMETER PackageName
+Use a side-by-side folder and ZIP in dist when an older build is open.
 #>
 [CmdletBinding()]
 param(
     [switch] $SkipFrontendInstall,
-    [switch] $Zip
+    [switch] $Zip,
+    [ValidatePattern('^Orbit-v2(?:-[a-zA-Z0-9_-]+)?$')] [string] $PackageName = 'Orbit-v2'
 )
 
 Set-StrictMode -Version Latest
@@ -27,7 +30,7 @@ if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) {
 $v2 = Split-Path -Parent $PSScriptRoot
 $desktop = Join-Path $v2 'desktop'
 $release = Join-Path $v2 'target\release'
-$output = Join-Path (Split-Path -Parent $v2) 'dist\Orbit-v2'
+$output = Join-Path (Split-Path -Parent $v2) "dist\$PackageName"
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 $cargo = Join-Path $cargoBin 'cargo.exe'
 foreach ($tool in 'rustup.exe', 'cargo.exe', 'rustc.exe') {
