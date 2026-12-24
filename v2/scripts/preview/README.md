@@ -12,7 +12,7 @@ npm.cmd --prefix v2/scripts/preview run preview
 
 `test` checks the bridge and HTTP server in Node without starting a browser. `preview` requires a current Chromium `Local State` seed at `%USERPROFILE%\.config\opencode\chrome-seed\Local State`. If the Windows password changed, refresh the seed before running. Every launch copies it into a unique profile under `%LOCALAPPDATA%\Temp\opencode`. A missing or invalid seed stops the run before launch. The runner closes the browser and loopback server and removes the temporary profile on exit.
 
-The runner serves `v2/desktop/dist` on a random port at `127.0.0.1`. Playwright injects the synthetic `O:` drive into each page before the app starts. No Tauri process, database, real scan, or elevation is involved. The two pages simulate an empty index and a saved scan. The runner checks visible drive and folder names and fails on uncaught browser errors, console errors, HTTP errors or external requests.
+The runner serves `v2/desktop/dist` on a random port at `127.0.0.1`. Playwright injects the synthetic `O:` drive into each page before the app starts. No Tauri process, database, real scan, or elevation is involved. The pages simulate an empty index, a missing reader and a saved scan. The runner checks the Standard default, Fast confirmation and cancellation, reader availability, and visible drive and folder names. It fails on uncaught browser errors, console errors, HTTP errors or external requests.
 
 Screenshots default to `v2/scripts/preview/screenshots/`. To choose a directory, pass an absolute path after `--`:
 

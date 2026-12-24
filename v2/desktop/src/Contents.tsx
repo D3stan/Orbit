@@ -11,7 +11,7 @@ const filters: Record<string, () => SearchOptions> = {
   'All items': () => ({}),
   'Folders': () => ({ foldersOnly: true }),
   'Files': () => ({ filesOnly: true }),
-  '1 GB or larger': () => ({ minBytes: 1024 ** 3 }),
+  '1 GiB or larger': () => ({ minBytes: 1024 ** 3 }),
   'Stale folders · 180 days': () => ({ foldersOnly: true, beforeUtc: Math.floor(Date.now() / 1000) - 180 * 86400 }),
 };
 const columns = [

@@ -7,15 +7,16 @@ export const palette = ['#4d96ff', '#32c6b2', '#9a7bff', '#67c985', '#ffa25e', '
 
 const integers = new Intl.NumberFormat();
 const sizes = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const compactSizes = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
 const dates = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 export const number = (value: number) => integers.format(value);
-export function bytes(value: number) {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
+export function bytes(value: number, compact = false) {
   let i = 0;
   while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
-  return `${i ? sizes.format(value) : number(value)} ${units[i]}`;
+  return `${i ? (compact ? compactSizes : sizes).format(value) : number(value)} ${units[i]}`;
 }
 export const date = (seconds: number) => seconds > 0 && seconds <= 253402300799 ? dates.format(seconds * 1000) : '—';
 export const percent = (value: number, total: number) => total > 0 ? `${(100 * value / total).toFixed(1)}%` : '—';

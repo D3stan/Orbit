@@ -1,19 +1,9 @@
 import { TAU, type Layout, type Region } from './DiskMapLayout';
+import { bytes, palette } from './presentation';
 
-const palette = ['#4d96ff', '#32c6b2', '#9a7bff', '#67c985', '#ffa25e', '#ee709e', '#46b9ef', '#e5c45e'];
 const background = '#191a1e';
 const font = '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
-const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
-
-export function formatBytes(bytes: number) {
-  let unit = 0;
-  while (bytes >= 1024 && unit < units.length - 1) {
-    bytes /= 1024;
-    unit++;
-  }
-  return `${number.format(bytes)} ${units[unit]}`;
-}
+export const formatBytes = (value: number) => bytes(value, true);
 
 export function label({ data: { item } }: Region) {
   return item ? item.name || item.path : 'Other items';

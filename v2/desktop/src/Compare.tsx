@@ -5,6 +5,7 @@ import {
   HardDrive, History, Info, LoaderCircle, Search, SearchX, X,
 } from 'lucide-react';
 import { api, type Change, type Comparison } from './api';
+import { bytes } from './presentation';
 import './Compare.css';
 
 const intervals = [1, 7, 30];
@@ -13,23 +14,15 @@ const sizes = [0, 2 ** 20, 10 * 2 ** 20, 100 * 2 ** 20, 2 ** 30];
 const dateFormat = new Intl.DateTimeFormat(undefined, {
   month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC',
 });
-const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 const dateLabel = (day: number) => dateFormat.format(day * 86_400_000);
 const trimPath = (path: string) => path.replace(/[\\/]+$/, '');
 const normalize = (path: string) => trimPath(path).replaceAll('/', '\\').toLowerCase();
 const displayPath = (path: string) => /^[a-z]:$/i.test(path) ? `${path}\\` : path;
 const direction = (delta: number) => delta > 0 ? 'grew' : delta < 0 ? 'shrank' : undefined;
 
-function size(bytes: number, signed = false) {
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
-  let value = Math.abs(bytes);
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  const sign = signed && bytes ? (bytes > 0 ? '+' : '−') : '';
-  return `${sign}${numberFormat.format(value)} ${units[unit]}`;
+function size(value: number, signed = false) {
+  const sign = signed && value ? (value > 0 ? '+' : '−') : '';
+  return sign + bytes(Math.abs(value), true);
 }
 
 type SortKey = 'path' | 'previous' | 'current' | 'delta';
@@ -185,7 +178,7 @@ function Changes({ result, volume, retry }: { result?: Result; volume: string; r
         </div>
       )}
       <footer className="cmp-footer">
-        <strong role="status">{rows.length} of {changes.length} changes shown</strong>
+        <strong role="status">{rows.length} of {changes.length === 500 ? 'top 500' : changes.length} changes shown</strong>
         <span><Info size={14} />History includes the root and folders ≥ 1 MiB. A dash means no size was recorded.</span>
       </footer>
     </>}
