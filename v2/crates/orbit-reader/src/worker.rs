@@ -152,3 +152,6 @@ fn dispatch(
         _ => bail!("Unexpected reader command"),
     }
 }
+
+#[cfg(test)]
+mod tests;

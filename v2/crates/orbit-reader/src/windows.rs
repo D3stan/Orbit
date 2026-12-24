@@ -287,6 +287,10 @@ impl Pipe {
         self.io(cancel, deadline, Some(process), |handle, op| unsafe {
             ConnectNamedPipe(handle, op)
         })?;
+        self.check_client(pid)
+    }
+
+    fn check_client(&self, pid: u32) -> Result<()> {
         let mut peer = 0;
         unsafe {
             success(GetNamedPipeClientProcessId(
@@ -294,7 +298,7 @@ impl Pipe {
                 &mut peer,
             ))?;
         }
-        ensure!(pid == peer, "Unexpected reader pipe client");
+        ensure!(pid != 0 && pid == peer, "Unexpected reader pipe client");
         Ok(())
     }
 
@@ -416,5 +420,90 @@ impl Drop for Pending {
                 GetOverlappedResult(self.handle, self.op, &mut count, 1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_pair() -> Result<(Pipe, Pipe)> {
+    let name = nonce()?;
+    let server = Pipe::create(&name)?;
+    let worker = Pipe::connect(&name, std::process::id())?;
+    server.accept(
+        unsafe { GetCurrentProcess() },
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(2),
+    )?;
+    Ok((server, worker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl,
+    };
+
+    #[test]
+    fn pipe_dacl_has_only_the_current_user() -> Result<()> {
+        let name = nonce()?;
+        let server = Pipe::create(&name)?;
+        assert!(Pipe::create(&name).is_err());
+        let worker = Pipe::connect(&name, std::process::id())?;
+        let mut descriptor = [0usize; 64];
+        let (mut len, mut present, mut defaulted) = (0, 0, 0);
+        let mut acl = null_mut();
+        let mut ace = null_mut();
+        unsafe {
+            success(GetKernelObjectSecurity(
+                worker.handle.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                descriptor.as_mut_ptr().cast(),
+                size_of_val(&descriptor) as u32,
+                &mut len,
+            ))?;
+            success(GetSecurityDescriptorDacl(
+                descriptor.as_mut_ptr().cast(),
+                &mut present,
+                &mut acl,
+                &mut defaulted,
+            ))?;
+            assert!(present != 0 && !acl.is_null());
+            assert_eq!((*acl).AceCount, 1);
+            success(GetAce(acl, 0, &mut ace))?;
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            assert_eq!((*ace).Mask, PIPE_RIGHTS);
+            with_user(|sid| {
+                assert_ne!(EqualSid((&raw mut (*ace).SidStart).cast(), sid), 0);
+                Ok(())
+            })?;
+        }
+        drop(server);
+        assert!(!worker.connected());
+        Ok(())
+    }
+
+    #[test]
+    fn both_ends_reject_unexpected_process_ids() -> Result<()> {
+        let name = nonce()?;
+        let server = Pipe::create(&name)?;
+        let other_pid = std::process::id().wrapping_add(1);
+        assert!(Pipe::connect(&name, other_pid).is_err());
+        drop(server);
+        let (server, _worker) = test_pair()?;
+        assert!(server.check_client(other_pid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_cancels_only_the_outstanding_read() -> Result<()> {
+        let (server, worker) = test_pair()?;
+        let cancel = AtomicBool::new(false);
+        let timeout = server
+            .receive(&cancel, Instant::now() + Duration::from_millis(20))
+            .unwrap_err();
+        assert!(format!("{timeout:#}").contains("timed out"));
+        worker.send(&Packet::Hello(b'X'), &cancel)?;
+        assert_eq!(server.response(&cancel)?, Packet::Hello(b'X'));
+        Ok(())
     }
 }
