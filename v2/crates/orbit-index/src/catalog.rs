@@ -3,8 +3,8 @@
 
 use crate::storage;
 use anyhow::{Context, Result, ensure};
-use orbit_core::{Item, ROOT, Summary};
-use rusqlite::{Connection, OptionalExtension, Row, Statement};
+use orbit_core::{Item, ROOT, Search, Summary};
+use rusqlite::{Connection, OptionalExtension, Row, Statement, ToSql};
 use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
@@ -53,6 +53,108 @@ pub fn get(db: &Connection, id: i64) -> Result<Item> {
         rows.next()?
             .with_context(|| format!("Item {id} is not in the current index"))?,
     )
+}
+
+/// Return direct children when a parent is provided, or search the entire
+/// index. Offsets always count matches in descending size, ascending ID order.
+pub fn search(db: &Connection, query: &Search) -> Result<Vec<Item>> {
+    let parent = query
+        .parent
+        .as_deref()
+        .map(str::parse::<i64>)
+        .transpose()
+        .context("Invalid parent ID")?;
+    let limit = match query.limit {
+        0 => 100,
+        n => n.min(500),
+    };
+    if (query.files_only && query.folders_only) || query.offset > i64::MAX as usize {
+        return Ok(Vec::new());
+    }
+
+    let tx = db.unchecked_transaction()?;
+    let mut paths = Paths::new(&tx)?;
+    let mut sql = format!("SELECT {COLUMNS} FROM nodes");
+    let mut args: Vec<&dyn ToSql> = vec![&ROOT];
+    // SQLite LIKE only folds ASCII and has a pattern size limit. Stream other
+    // queries in index order, counting matches in Rust before applying offset.
+    let native = query.query.is_ascii() && query.query.len() <= 512 && !query.query.contains('\0');
+    if native && !query.query.is_empty() && parent.is_none() && query.min_bytes <= 0 {
+        // Full substring scan: avoid a random table lookup for every name.
+        sql.push_str(" NOT INDEXED");
+    }
+    sql.push_str(" WHERE id<>?");
+    if let Some(id) = &parent {
+        sql.push_str(" AND parent=?");
+        args.push(id);
+    }
+    if query.min_bytes > 0 {
+        sql.push_str(" AND bytes>=?");
+        args.push(&query.min_bytes);
+    }
+    if query.folders_only {
+        sql.push_str(" AND dir=1");
+    } else if query.files_only {
+        sql.push_str(" AND dir=0");
+    }
+    if query.before_utc != 0 {
+        sql.push_str(" AND latest>0 AND latest<?");
+        args.push(&query.before_utc);
+    }
+    let pattern;
+    if native && !query.query.is_empty() {
+        pattern = format!(
+            "%{}%",
+            query
+                .query
+                .replace('!', "!!")
+                .replace('%', "!%")
+                .replace('_', "!_")
+        );
+        sql.push_str(" AND name LIKE ? ESCAPE '!'");
+        args.push(&pattern);
+    }
+    sql.push_str(" ORDER BY bytes DESC,id ASC");
+    if native {
+        sql.push_str(" LIMIT ? OFFSET ?");
+        args.push(&limit);
+        args.push(&query.offset);
+    }
+    let mut stmt = tx.prepare(&sql)?;
+    let mut rows = stmt.query(args.as_slice())?;
+    let needle = (!native).then(|| fold(&query.query));
+    let mut skip = query.offset;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(needle) = &needle {
+            let name = row.get_ref(2)?.as_str()?;
+            if (!needle.is_ascii() && name.is_ascii()) || !fold(name).contains(needle) {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+        }
+        items.push(paths.read(row)?);
+        if items.len() == limit {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+// Use one character per input character. Expansions such as ß -> SS would
+// make a search for the literal character match unrelated ASCII names.
+fn fold(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            let mut upper = ch.to_uppercase();
+            let first = upper.next().unwrap();
+            if upper.next().is_none() { first } else { ch }
+        })
+        .collect()
 }
 
 struct Paths<'db> {

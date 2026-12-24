@@ -79,3 +79,83 @@ fn invalid_ancestry_returns_errors() -> Result<()> {
     assert!(get(&db, ROOT).is_err());
     Ok(())
 }
+
+#[test]
+fn literal_names_and_direct_child_filters() -> Result<()> {
+    let db = index()?;
+    let find = |needle: &str| {
+        search(
+            &db,
+            &Search {
+                query: needle.into(),
+                ..Search::default()
+            },
+        )
+    };
+    for needle in [
+        "éTÉ",
+        "_",
+        "%",
+        "!",
+        "_100%!",
+        "Été_100%!",
+        "O'BRIEN",
+        "bIn",
+    ] {
+        let hits = find(needle)?;
+        assert_eq!(hits.len(), 1, "{needle}");
+        assert_eq!(hits[0].id, "9007199254740993");
+    }
+    for needle in ["root", "' OR 1=1 --", "O'\0Brien", "*", &"%".repeat(60000)] {
+        assert!(find(needle)?.is_empty());
+    }
+    let mut q = Search {
+        parent: Some("10".into()),
+        files_only: true,
+        ..Search::default()
+    };
+    let direct_files = search(&db, &q)?;
+    assert_eq!(direct_files.len(), 1);
+    assert_eq!(direct_files[0].id, "12");
+    q.before_utc = 46;
+    assert!(search(&db, &q)?.is_empty()); // Unknown time is excluded.
+    q.folders_only = true;
+    assert!(search(&db, &q)?.is_empty());
+    q.files_only = false;
+    q.min_bytes = 40;
+    assert_eq!(search(&db, &q)?[0].id, "11");
+    q.before_utc = 45;
+    assert!(search(&db, &q)?.is_empty());
+    q.parent = Some("10 OR 1".into());
+    assert!(search(&db, &q).is_err());
+    Ok(())
+}
+
+#[test]
+fn tied_pages_filter_before_skipping_and_limiting() -> Result<()> {
+    let db = index()?;
+    db.execute_batch(
+        "WITH RECURSIVE ids(n) AS (VALUES(1017) UNION ALL SELECT n-1 FROM ids WHERE n>1)
+        INSERT INTO nodes SELECT n+100,5,'Über_' || (1018-n),0,0,0,1,0,n%3,n%3,1,1 FROM ids;",
+    )?;
+    let mut expected: Vec<i64> = (1..=1017).collect();
+    expected.sort_by_key(|n| (std::cmp::Reverse(n % 3), *n));
+    let mut q = Search {
+        query: "ber".into(),
+        ..Search::default()
+    };
+    assert_eq!(search(&db, &q)?.len(), 100);
+    q.limit = usize::MAX;
+    for needle in ["ber", "üBER_"] {
+        q.query = needle.into();
+        for offset in [0, 500, 1000, 1017, usize::MAX] {
+            q.offset = offset;
+            let page = search(&db, &q)?;
+            assert_eq!(page.len(), 1017usize.saturating_sub(offset).min(500));
+            for (i, item) in page.iter().enumerate() {
+                assert_eq!(item.id, (expected[offset + i] + 100).to_string());
+            }
+        }
+    }
+    Ok(())
+}
