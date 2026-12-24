@@ -16,6 +16,29 @@ pub mod worker;
 #[cfg(windows)]
 use {protocol::Packet, windows::Pipe};
 
+/// Reject elevated callers before starting unprivileged Orbit operations.
+pub fn require_unprivileged() -> Result<()> {
+    #[cfg(windows)]
+    ensure!(
+        !windows::elevated()?,
+        "Run Orbit as a standard user. Only the NTFS reader needs elevation."
+    );
+    Ok(())
+}
+
+/// The reader completed a journal request without a usable result. The same
+/// session can still be used for a full scan of the approved volume.
+#[derive(Debug)]
+pub struct JournalUnavailable;
+
+impl std::fmt::Display for JournalUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NTFS journal unavailable, replaced, or outside the supported interval")
+    }
+}
+
+impl std::error::Error for JournalUnavailable {}
+
 /// The caller owns one session per drive, with at most one operation in flight.
 pub struct Client {
     #[cfg(windows)]
@@ -70,7 +93,7 @@ impl Client {
             && matches!(command, Packet::Capture | Packet::Changed(..))
         {
             self.pipe = Some(pipe);
-            bail!("NTFS journal unavailable, replaced, or outside the supported interval");
+            return Err(JournalUnavailable.into());
         }
         if response == Packet::Failure {
             bail!("The elevated reader could not read NTFS metadata");
