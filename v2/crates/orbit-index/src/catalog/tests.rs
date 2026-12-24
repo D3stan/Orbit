@@ -161,6 +161,69 @@ fn tied_pages_filter_before_skipping_and_limiting() -> Result<()> {
 }
 
 #[test]
+fn sparse_substrings_preserve_filters_ties_and_offsets_after_probe() -> Result<()> {
+    let db = index()?;
+    // Enough candidates to exhaust the size-ordered probe. Some early matches
+    // have already been read when the search switches to a table scan.
+    db.execute_batch(
+        "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<24000)
+         INSERT INTO nodes SELECT n+100,5,
+             CASE WHEN n%211=0 THEN 'Été_%!' ELSE 'other' END,
+             n%3=0,0,0,1,0,n%8,0,n%5,1 FROM ids;",
+    )?;
+    let mut expected: Vec<i64> = (1..=24000)
+        .filter(|n| n % 211 == 0 && n % 3 != 0 && n % 8 >= 1 && (1..4).contains(&(n % 5)))
+        .collect();
+    expected.sort_by_key(|n| (Reverse(n % 8), *n));
+    assert!(expected.len() > 25);
+    for term in ["_%!", "éTÉ_%!"] {
+        for offset in [0, 6, expected.len() - 2, expected.len()] {
+            let page = search(
+                &db,
+                &Search {
+                    query: term.into(),
+                    files_only: true,
+                    before_utc: 4,
+                    min_bytes: 1,
+                    limit: 19,
+                    offset,
+                    ..Search::default()
+                },
+            )?;
+            let ids: Vec<_> = page.iter().map(|item| item.id.clone()).collect();
+            let want: Vec<_> = expected
+                .iter()
+                .skip(offset)
+                .take(19)
+                .map(|n| (n + 100).to_string())
+                .collect();
+            assert_eq!(ids, want, "{term}, offset {offset}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deep_substring_pages_and_large_offsets() -> Result<()> {
+    let db = index()?;
+    db.execute_batch(
+        "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<9000)
+         INSERT INTO nodes SELECT n+100,5,'Über',0,0,0,1,0,11,0,1,1 FROM ids;",
+    )?;
+    for term in ["ber", "ÜBER"] {
+        let mut q = Search {
+            query: term.into(),
+            offset: 8999,
+            ..Search::default()
+        };
+        assert_eq!(search(&db, &q)?, [get(&db, 9100)?]);
+        q.offset = i64::MAX as usize;
+        assert!(search(&db, &q)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn tree_is_flat_parent_first_and_bounded() -> Result<()> {
     let db = index()?;
     let ids = |p, depth, budget| -> Result<Vec<String>> {

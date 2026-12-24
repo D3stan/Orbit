@@ -6,12 +6,15 @@ use anyhow::{Context, Result, ensure};
 use orbit_core::{Change, Comparison, Item, ROOT, Search, Summary};
 use rusqlite::{Connection, OptionalExtension, Row, Statement, ToSql};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 #[cfg(test)]
 mod tests;
 
 const COLUMNS: &str = "id,parent,name,dir,bytes,disk,latest,files,reparse";
+// Bound the sequential scan's heap to 128 KiB of (size, id) pairs. For
+// deeper pages, stream in index order or let SQLite page ASCII matches.
+const MAX_RANK: usize = 8192;
 
 pub fn volumes() -> Result<Vec<Summary>> {
     let mut result = Vec::new();
@@ -75,31 +78,21 @@ pub fn search(db: &Connection, query: &Search) -> Result<Vec<Item>> {
 
     let tx = db.unchecked_transaction()?;
     let mut paths = Paths::new(&tx)?;
-    let mut sql = format!("SELECT {COLUMNS} FROM nodes");
+    let mut filter = String::from("id<>?");
     let mut args: Vec<&dyn ToSql> = vec![&ROOT];
-    // SQLite LIKE only folds ASCII and has a pattern size limit. Stream other
-    // queries in index order, counting matches in Rust before applying offset.
+    // SQLite LIKE only folds ASCII and has a pattern size limit.
     let native = query.query.is_ascii() && query.query.len() <= 512 && !query.query.contains('\0');
-    if native && !query.query.is_empty() && parent.is_none() && query.min_bytes <= 0 {
-        // Full substring scan: avoid a random table lookup for every name.
-        sql.push_str(" NOT INDEXED");
-    }
-    sql.push_str(" WHERE id<>?");
     if let Some(id) = &parent {
-        sql.push_str(" AND parent=?");
+        filter.push_str(" AND parent=?");
         args.push(id);
     }
-    if query.min_bytes > 0 {
-        sql.push_str(" AND bytes>=?");
-        args.push(&query.min_bytes);
-    }
     if query.folders_only {
-        sql.push_str(" AND dir=1");
+        filter.push_str(" AND dir=1");
     } else if query.files_only {
-        sql.push_str(" AND dir=0");
+        filter.push_str(" AND dir=0");
     }
     if query.before_utc != 0 {
-        sql.push_str(" AND latest>0 AND latest<?");
+        filter.push_str(" AND latest>0 AND latest<?");
         args.push(&query.before_utc);
     }
     let pattern;
@@ -112,30 +105,74 @@ pub fn search(db: &Connection, query: &Search) -> Result<Vec<Item>> {
                 .replace('%', "!%")
                 .replace('_', "!_")
         );
-        sql.push_str(" AND name LIKE ? ESCAPE '!'");
+        filter.push_str(" AND name LIKE ? ESCAPE '!'");
         args.push(&pattern);
     }
+    let needle = (!native).then(|| fold(&query.query));
+    let rank = query.offset.saturating_add(limit);
+    let substring = parent.is_none() && !query.query.is_empty();
+    let probe = substring && rank <= MAX_RANK;
+    // Common terms often fill a page from just the largest few records. Test
+    // predicates in the SELECT list so even rejected rows count toward the
+    // probe budget. Keep the size cutoff as an index range.
+    let mut sql = if probe {
+        format!("SELECT {COLUMNS}, {filter} FROM nodes")
+    } else if substring && native && query.min_bytes <= 0 {
+        format!("SELECT {COLUMNS} FROM nodes NOT INDEXED WHERE {filter}")
+    } else {
+        format!("SELECT {COLUMNS} FROM nodes WHERE {filter}")
+    };
+    if query.min_bytes > 0 {
+        sql.push_str(if probe {
+            " WHERE bytes>=?"
+        } else {
+            " AND bytes>=?"
+        });
+        filter.push_str(" AND bytes>=?");
+        args.push(&query.min_bytes);
+    }
     sql.push_str(" ORDER BY bytes DESC,id ASC");
-    if native {
+    if native && !probe {
         sql.push_str(" LIMIT ? OFFSET ?");
         args.push(&limit);
         args.push(&query.offset);
     }
+    // Allow larger pages and selective size ranges more index reads before
+    // paying for a full scan. A sparse first page needs only a short probe.
+    let budget = if query.min_bytes > 0 {
+        8192
+    } else {
+        rank.saturating_mul(16).clamp(2048, 8192)
+    };
     let mut stmt = tx.prepare(&sql)?;
     let mut rows = stmt.query(args.as_slice())?;
-    let needle = (!native).then(|| fold(&query.query));
-    let mut skip = query.offset;
+    let mut skip = if native && !probe { 0 } else { query.offset };
     let mut items = Vec::new();
+    let mut visited = 0;
     while let Some(row) = rows.next()? {
-        if let Some(needle) = &needle {
-            let name = row.get_ref(2)?.as_str()?;
-            if (!needle.is_ascii() && name.is_ascii()) || !fold(name).contains(needle) {
+        if probe {
+            visited += 1;
+            if visited > budget {
+                // Restart in table order within the same snapshot. The probe
+                // already resolved the first part of this page in final order.
+                let keys = scan_matches(&tx, &filter, &args, needle.as_deref(), rank)?;
+                let mut lookup = tx.prepare(&format!("SELECT {COLUMNS} FROM nodes WHERE id=?"))?;
+                for (_, id) in keys.into_iter().skip(query.offset + items.len()) {
+                    let mut hit = lookup.query([id])?;
+                    items.push(paths.read(hit.next()?.context("Missing search result")?)?);
+                }
+                break;
+            }
+            if !row.get::<_, bool>(9)? {
                 continue;
             }
-            if skip > 0 {
-                skip -= 1;
-                continue;
-            }
+        }
+        if !matches_name(row, needle.as_deref())? {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
+            continue;
         }
         items.push(paths.read(row)?);
         if items.len() == limit {
@@ -143,6 +180,41 @@ pub fn search(db: &Connection, query: &Search) -> Result<Vec<Item>> {
         }
     }
     Ok(items)
+}
+
+// The largest heap key is the worst match so far: smallest size, highest ID.
+fn scan_matches(
+    db: &Connection,
+    filter: &str,
+    args: &[&dyn ToSql],
+    needle: Option<&str>,
+    rank: usize,
+) -> Result<Vec<(Reverse<i64>, i64)>> {
+    debug_assert!((1..=MAX_RANK).contains(&rank));
+    let mut scan = db.prepare(&format!(
+        "SELECT id,bytes,name FROM nodes NOT INDEXED WHERE {filter}"
+    ))?;
+    let mut rows = scan.query(args)?;
+    let mut best = BinaryHeap::new();
+    while let Some(row) = rows.next()? {
+        if matches_name(row, needle)? {
+            let key = (Reverse(row.get::<_, i64>(1)?), row.get::<_, i64>(0)?);
+            if best.len() < rank {
+                best.push(key);
+            } else if key < *best.peek().unwrap() {
+                *best.peek_mut().unwrap() = key;
+            }
+        }
+    }
+    Ok(best.into_sorted_vec())
+}
+
+fn matches_name(row: &Row<'_>, needle: Option<&str>) -> Result<bool> {
+    let Some(needle) = needle else {
+        return Ok(true);
+    };
+    let name = row.get_ref(2)?.as_str()?;
+    Ok((needle.is_ascii() || !name.is_ascii()) && fold(name).contains(needle))
 }
 
 // Use one character per input character. Expansions such as ß -> SS would
