@@ -1,0 +1,252 @@
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context, Result, ensure};
+use orbit_core::Entry;
+use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA};
+
+use super::record::{Extensions, Fields, FileRef, Record, Value};
+use super::runs::{Run, Runs};
+use super::{ATTRIBUTE_LIST, Geometry, ID_MASK, check_cancel, i64_at, u32_at};
+
+const BLOCK_SIZE: usize = 4 * 1024 * 1024;
+const MAX_LIST_SIZE: i64 = 64 * 1024 * 1024;
+
+/// Both metadata requests and volume reads are simulated in the parser tests.
+pub(super) trait Device {
+    fn control(&mut self, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize>;
+    fn read_at(&mut self, position: i64, destination: &mut [u8]) -> Result<usize>;
+}
+
+pub(super) struct Volume<'a> {
+    device: &'a mut dyn Device,
+    geo: Geometry,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> Volume<'a> {
+    pub(super) fn new(device: &'a mut dyn Device, cancel: &'a AtomicBool) -> Result<Self> {
+        check_cancel(cancel)?;
+        let mut data = [0; 96];
+        let len = device.control(FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut data)?;
+        let geo = Geometry::parse(
+            data.get(..len)
+                .context("Invalid NTFS volume response length")?,
+        )?;
+        Ok(Self {
+            device,
+            geo,
+            cancel,
+        })
+    }
+
+    pub(super) fn read(&mut self, emit: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
+        let geo = self.geo;
+        let mut scratch = vec![0; 16 + geo.record_size];
+        let mapping = self.mft_runs(&mut scratch)?;
+        let mut runs = mapping.as_slice();
+        let mut storage = Vec::new();
+        let block = aligned_buffer(&mut storage, BLOCK_SIZE, geo.sector_size);
+        let mut offset = 0;
+        while offset < geo.mft_len {
+            let count = (geo.mft_len - offset).min(BLOCK_SIZE as i64) as usize;
+            let rounded = count.next_multiple_of(geo.sector_size);
+            self.read_stream(&mut runs, offset, &mut block[..rounded])?;
+            // Both the block and the MFT length are whole numbers of records.
+            let first_id = offset / geo.record_size as i64;
+            for (index, bytes) in block[..count].chunks_exact_mut(geo.record_size).enumerate() {
+                check_cancel(self.cancel)?;
+                let id = first_id + index as i64;
+                let parsed = Record::parse(bytes, id, geo.sector_size, None)
+                    .and_then(|record| self.entry(record));
+                let entry = match parsed {
+                    Ok(entry) => entry,
+                    Err(err) if err.is::<std::io::Error>() => return Err(err),
+                    // A live update can tear a record, change its signature or
+                    // race an extension lookup. Ask NTFS for a consistent copy.
+                    Err(_) => self.read_one(id, &mut scratch)?,
+                };
+                if let Some(entry) = entry {
+                    emit(entry)?;
+                }
+            }
+            offset += count as i64;
+        }
+        check_cancel(self.cancel)
+    }
+
+    pub(super) fn read_many(&mut self, ids: &[i64]) -> Result<Vec<Entry>> {
+        let mut scratch = vec![0; 16 + self.geo.record_size];
+        let mut entries = Vec::new();
+        for &id in ids {
+            if let Some(entry) = self.read_one(id, &mut scratch)? {
+                entries.push(entry);
+            }
+        }
+        check_cancel(self.cancel)?;
+        Ok(entries)
+    }
+
+    fn read_one(&mut self, id: i64, scratch: &mut [u8]) -> Result<Option<Entry>> {
+        let record = self.get_record(id, scratch)?;
+        self.entry(record)
+            .with_context(|| format!("Invalid NTFS record {id}"))
+    }
+
+    fn get_record<'b>(&mut self, id: i64, scratch: &'b mut [u8]) -> Result<Option<Record<'b>>> {
+        check_cancel(self.cancel)?;
+        ensure!((0..=ID_MASK).contains(&id), "Invalid NTFS record number");
+        let size = self.geo.record_size;
+        if id >= self.geo.mft_len / size as i64 {
+            return Ok(None);
+        }
+        let n = self
+            .device
+            .control(FSCTL_GET_NTFS_FILE_RECORD, &id.to_le_bytes(), scratch)?;
+        // NTFS_FILE_RECORD_OUTPUT_BUFFER uses a 12-byte header, even though
+        // the struct's trailing array and alignment occupy 16 bytes in C.
+        ensure!(
+            n >= 12 + size && n <= scratch.len() && u32_at(scratch, 8)? as usize == size,
+            "Invalid NTFS response length for record {id}"
+        );
+        let returned = FileRef::read(scratch, 0)?;
+        // NTFS returns the nearest in-use record at or below the request.
+        if returned.id() < id {
+            return Ok(None);
+        }
+        ensure!(
+            returned.id() == id,
+            "Unexpected NTFS record number for {id}"
+        );
+        Record::parse(
+            &mut scratch[12..12 + size],
+            id,
+            self.geo.sector_size,
+            Some(returned),
+        )
+        .with_context(|| format!("Invalid NTFS file record {id}"))
+    }
+
+    fn entry(&mut self, record: Option<Record<'_>>) -> Result<Option<Entry>> {
+        let Some(base) = record.filter(|r| r.base.is_none()) else {
+            return Ok(None);
+        };
+        let geo = self.geo;
+        let mut fields = Fields::default();
+        fields.collect(&base, geo)?;
+        let expects_data = fields.needs_list(&base)
+            && self.extensions(&base, false, |part| fields.collect(part, geo))?;
+        fields.finish(&base, expects_data)
+    }
+
+    fn mft_runs(&mut self, scratch: &mut [u8]) -> Result<Vec<Run>> {
+        let geo = self.geo;
+        let base = self
+            .get_record(0, scratch)?
+            .filter(|r| r.base.is_none())
+            .context("Missing $MFT base record")?;
+        let mut runs = Runs::default();
+        runs.add_mft_record(&base, geo)?;
+        self.extensions(&base, true, |part| runs.add_mft_record(part, geo))?;
+        let runs = runs.finish(geo.mft_len)?;
+        ensure!(
+            runs.first()
+                .is_some_and(|run| run.physical == geo.mft_start * geo.cluster_size),
+            "$MFT run list disagrees with the NTFS volume header"
+        );
+        Ok(runs)
+    }
+
+    /// Resolve each referenced FILE once, in list order, while keeping the
+    /// base record alive in a separate buffer. Check both ends of every link.
+    fn extensions(
+        &mut self,
+        base: &Record<'_>,
+        mft: bool,
+        mut visit: impl FnMut(&Record<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        let mut extensions = Extensions::default();
+        let mut attrs = base.attributes();
+        while let Some((kind, value)) = attrs.next()? {
+            if kind != ATTRIBUTE_LIST {
+                continue;
+            }
+            let mut storage = Vec::new();
+            let list = match value {
+                Value::Resident(list) => list,
+                Value::Nonresident(a) => self.read_list(a, &mut storage)?,
+            };
+            extensions.add_list(list, base.reference, mft, self.cancel)?;
+        }
+        if !extensions.parts.is_empty() {
+            let mut scratch = vec![0; 16 + self.geo.record_size];
+            for reference in extensions.parts {
+                let part = self
+                    .get_record(reference.id(), &mut scratch)?
+                    .filter(|r| r.reference == reference && r.base == Some(base.reference))
+                    .with_context(|| {
+                        format!(
+                            "Stale NTFS extension {} for record {}",
+                            reference.id(),
+                            base.reference.id()
+                        )
+                    })?;
+                visit(&part)?;
+            }
+        }
+        Ok(extensions.expects_data)
+    }
+
+    fn read_list<'b>(&mut self, a: &[u8], storage: &'b mut Vec<u8>) -> Result<&'b [u8]> {
+        // The list must describe its own complete mapping in the base segment.
+        let length = i64_at(a, 48)?;
+        ensure!(
+            (1..=MAX_LIST_SIZE).contains(&length) && i64_at(a, 56)? >= length,
+            "Invalid or unsupported NTFS attribute list length"
+        );
+        let mut runs = Runs::default();
+        runs.add_extent(a, self.geo)?;
+        let runs = runs.finish(length)?;
+        let length = length as usize;
+        let sector = self.geo.sector_size;
+        let data = aligned_buffer(storage, length.next_multiple_of(sector), sector);
+        self.read_stream(&mut runs.as_slice(), 0, data)?;
+        Ok(&data[..length])
+    }
+
+    fn read_stream(
+        &mut self,
+        runs: &mut &[Run],
+        mut offset: i64,
+        mut dst: &mut [u8],
+    ) -> Result<()> {
+        while !dst.is_empty() {
+            check_cancel(self.cancel)?;
+            while runs.first().is_some_and(|r| r.end <= offset) {
+                *runs = &runs[1..];
+            }
+            let run = runs
+                .first()
+                .filter(|r| r.start <= offset)
+                .with_context(|| format!("Missing NTFS run at stream offset {offset}"))?;
+            let count = (run.end - offset).min(dst.len() as i64) as usize;
+            let position = run.physical + (offset - run.start);
+            let n = self.device.read_at(position, &mut dst[..count])?;
+            ensure!(
+                n > 0 && n <= count && n.is_multiple_of(self.geo.sector_size),
+                "Incomplete NTFS volume read at stream offset {offset}"
+            );
+            offset += n as i64;
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+}
+
+// A volume handle can be non-buffered. Choose a sector-aligned subslice of
+// an ordinary allocation and keep the allocation borrowed for the entire I/O.
+fn aligned_buffer(storage: &mut Vec<u8>, length: usize, sector: usize) -> &mut [u8] {
+    let alignment = sector.max(4096);
+    storage.resize(length + alignment - 1, 0);
+    let start = storage.as_ptr().align_offset(alignment);
+    &mut storage[start..start + length]
+}
