@@ -2,7 +2,7 @@
 //! SQLite writer per root. The elevated worker never receives a database path.
 use anyhow::{Context, Result, bail, ensure};
 use orbit_core::{Cursor, Entry, Summary, folder};
-use orbit_index::{storage, writer};
+use orbit_index::{catalog, storage, writer};
 use orbit_reader::Client;
 use rusqlite::Connection;
 use std::{
@@ -50,13 +50,6 @@ impl Reader for Client {
     ) -> Result<()> {
         Client::read(self, cancel, emit)
     }
-}
-
-fn summary(db: &Connection) -> Result<Summary> {
-    Ok(db.query_row(
-        "SELECT root,scanned,skipped,journal IS NOT NULL,bytes,disk,files FROM meta JOIN nodes ON nodes.id=5 LIMIT 1",
-        [], |r| Ok(Summary {volume:r.get(0)?, scanned:r.get(1)?, skipped:r.get(2)?, journal:r.get(3)?, bytes:r.get(4)?, allocated:r.get(5)?, files:r.get(6)?})
-    )?)
 }
 
 pub fn scan(
@@ -115,7 +108,7 @@ pub fn scan(
             Ok(skipped)
         })?;
     }
-    summary(&db)
+    catalog::summary(&db)
 }
 
 fn delta(

@@ -25,7 +25,7 @@ pub fn volumes() -> Result<Vec<Summary>> {
     Ok(result)
 }
 
-fn summary(db: &Connection) -> Result<Summary> {
+pub fn summary(db: &Connection) -> Result<Summary> {
     let tx = db.unchecked_transaction()?;
     Ok(tx.query_row(
         "SELECT root,scanned,skipped,journal IS NOT NULL,bytes,disk,files
