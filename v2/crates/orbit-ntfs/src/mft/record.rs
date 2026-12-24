@@ -9,7 +9,7 @@ use super::{
     i64_at, u16_at, u32_at,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub(super) struct FileRef(u64);
 
 impl FileRef {
@@ -186,11 +186,18 @@ impl<'a> Attributes<'a> {
     }
 }
 
+/// Keep both on-disk references until the full scan has checked the link.
+pub(super) struct ParsedEntry {
+    pub entry: Entry,
+    pub reference: FileRef,
+    pub parent: FileRef,
+}
+
 #[derive(Default)]
 pub(super) struct Fields {
     name: Option<String>,
     rank: u8,
-    parent_id: i64,
+    parent: FileRef,
     modified: i64,
     has_info: bool,
     has_list: bool,
@@ -250,7 +257,7 @@ impl Fields {
                 && (id == ROOT || (parent.id() != id && parent.id() != 0)),
             "Invalid NTFS name or parent for record {id}"
         );
-        if id == ROOT && parent.id() == ROOT && parent.sequence() != 0 {
+        if id == ROOT && parent.id() == ROOT && parent.sequence() != 0 && owner.sequence() != 0 {
             ensure!(parent == owner, "Stale NTFS root reference");
         }
         if rank > self.rank {
@@ -266,7 +273,7 @@ impl Fields {
                     .collect(),
             );
             self.rank = rank;
-            self.parent_id = parent.id();
+            self.parent = parent;
             if !self.has_info {
                 self.modified = i64_at(value, 16)?;
             }
@@ -279,7 +286,11 @@ impl Fields {
             && (self.rank < 2 || !self.has_info || (!record.directory && self.data.is_none()))
     }
 
-    pub(super) fn finish(self, record: &Record<'_>, expects_data: bool) -> Result<Option<Entry>> {
+    pub(super) fn finish(
+        self,
+        record: &Record<'_>,
+        expects_data: bool,
+    ) -> Result<Option<ParsedEntry>> {
         let id = record.reference.id();
         ensure!(
             !expects_data || self.data.is_some(),
@@ -306,9 +317,9 @@ impl Fields {
         } else {
             self.data.unwrap_or_default()
         };
-        Ok(Some(Entry {
+        let entry = Entry {
             id,
-            parent_id: if id == ROOT { 0 } else { self.parent_id },
+            parent_id: if id == ROOT { 0 } else { self.parent.id() },
             name,
             is_directory: record.directory,
             size,
@@ -319,6 +330,11 @@ impl Fields {
                 0
             },
             reparse: self.reparse,
+        };
+        Ok(Some(ParsedEntry {
+            entry,
+            reference: record.reference,
+            parent: self.parent,
         }))
     }
 }

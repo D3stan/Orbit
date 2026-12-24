@@ -1,15 +1,92 @@
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, ensure};
-use orbit_core::Entry;
+use orbit_core::{Entry, ROOT};
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA};
 
-use super::record::{Extensions, Fields, FileRef, Record, Value};
+use super::record::{Extensions, Fields, FileRef, ParsedEntry, Record, Value};
 use super::runs::{Run, Runs};
 use super::{ATTRIBUTE_LIST, Geometry, ID_MASK, check_cancel, i64_at, u32_at};
 
 const BLOCK_SIZE: usize = 4 * 1024 * 1024;
 const MAX_LIST_SIZE: i64 = 64 * 1024 * 1024;
+
+// Bound even a stream of bogus, distinct parent IDs. With 16-byte buckets
+// the final table is about 136 MiB on 64-bit Windows (204 MiB during growth).
+const MAX_DIRECTORY_IDS: usize = 7_000_000;
+
+#[derive(Default)]
+struct Directory {
+    sequence: u16,
+    present: bool,
+}
+
+/// One slot per directory, independent of child count or record order. The
+/// first known sequence constrains both the directory and all its children.
+#[derive(Default)]
+struct Directories(HashMap<i64, Directory>);
+
+impl Directories {
+    fn observe(&mut self, reference: FileRef) -> Result<&mut Directory> {
+        let id = reference.id();
+        let sequence = reference.sequence();
+        ensure!(
+            self.0.len() < MAX_DIRECTORY_IDS || self.0.contains_key(&id),
+            "More than {MAX_DIRECTORY_IDS} NTFS directory references"
+        );
+        self.0
+            .try_reserve(1)
+            .context("Cannot track NTFS directories")?;
+        let dir = self.0.entry(id).or_default();
+        if sequence != 0 {
+            ensure!(
+                dir.sequence == 0 || dir.sequence == sequence,
+                "Conflicting NTFS sequences for directory {id}: {} and {sequence}. Retry the scan.",
+                dir.sequence
+            );
+            dir.sequence = sequence;
+        }
+        Ok(dir)
+    }
+
+    fn check(&mut self, parsed: &ParsedEntry, record_count: i64) -> Result<()> {
+        if parsed.entry.is_directory {
+            self.observe(parsed.reference)?.present = true;
+        }
+        // The root's public parent is 0. Its on-disk self-reference can still
+        // supply a sequence when the header has none.
+        let parent = parsed.parent.id();
+        if parsed.entry.id == ROOT {
+            if parent == 0 {
+                return Ok(());
+            }
+            ensure!(parent == ROOT, "Invalid NTFS root parent");
+        }
+        ensure!(
+            parent < record_count,
+            "NTFS parent directory {parent} is outside the MFT. Retry the scan."
+        );
+        self.observe(parsed.parent)?;
+        Ok(())
+    }
+
+    fn finish(self, cancel: &AtomicBool) -> Result<()> {
+        check_cancel(cancel)?;
+        ensure!(
+            self.0.get(&ROOT).is_some_and(|root| root.present),
+            "Missing NTFS root directory"
+        );
+        for (id, dir) in self.0 {
+            check_cancel(cancel)?;
+            ensure!(
+                dir.present,
+                "Missing NTFS parent directory {id}. Retry the scan."
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Both metadata requests and volume reads are simulated in the parser tests.
 pub(super) trait Device {
@@ -46,6 +123,8 @@ impl<'a> Volume<'a> {
         let mut runs = mapping.as_slice();
         let mut storage = Vec::new();
         let block = aligned_buffer(&mut storage, BLOCK_SIZE, geo.sector_size);
+        let mut directories = Directories::default();
+        let record_count = geo.mft_len / geo.record_size as i64;
         let mut offset = 0;
         while offset < geo.mft_len {
             let count = (geo.mft_len - offset).min(BLOCK_SIZE as i64) as usize;
@@ -56,37 +135,39 @@ impl<'a> Volume<'a> {
             for (index, bytes) in block[..count].chunks_exact_mut(geo.record_size).enumerate() {
                 check_cancel(self.cancel)?;
                 let id = first_id + index as i64;
-                let parsed = Record::parse(bytes, id, geo.sector_size, None)
+                let raw = Record::parse(bytes, id, geo.sector_size, None)
                     .and_then(|record| self.entry(record));
-                let entry = match parsed {
+                let parsed = match raw {
                     Ok(entry) => entry,
                     Err(err) if err.is::<std::io::Error>() => return Err(err),
                     // A live update can tear a record, change its signature or
                     // race an extension lookup. Ask NTFS for a consistent copy.
                     Err(_) => self.read_one(id, &mut scratch)?,
                 };
-                if let Some(entry) = entry {
-                    emit(entry)?;
+                if let Some(parsed) = parsed {
+                    // Check only the final parse, including any FSCTL retry.
+                    directories.check(&parsed, record_count)?;
+                    emit(parsed.entry)?;
                 }
             }
             offset += count as i64;
         }
-        check_cancel(self.cancel)
+        directories.finish(self.cancel)
     }
 
     pub(super) fn read_many(&mut self, ids: &[i64]) -> Result<Vec<Entry>> {
         let mut scratch = vec![0; 16 + self.geo.record_size];
         let mut entries = Vec::new();
         for &id in ids {
-            if let Some(entry) = self.read_one(id, &mut scratch)? {
-                entries.push(entry);
+            if let Some(parsed) = self.read_one(id, &mut scratch)? {
+                entries.push(parsed.entry);
             }
         }
         check_cancel(self.cancel)?;
         Ok(entries)
     }
 
-    fn read_one(&mut self, id: i64, scratch: &mut [u8]) -> Result<Option<Entry>> {
+    fn read_one(&mut self, id: i64, scratch: &mut [u8]) -> Result<Option<ParsedEntry>> {
         let record = self.get_record(id, scratch)?;
         self.entry(record)
             .with_context(|| format!("Invalid NTFS record {id}"))
@@ -126,7 +207,7 @@ impl<'a> Volume<'a> {
         .with_context(|| format!("Invalid NTFS file record {id}"))
     }
 
-    fn entry(&mut self, record: Option<Record<'_>>) -> Result<Option<Entry>> {
+    fn entry(&mut self, record: Option<Record<'_>>) -> Result<Option<ParsedEntry>> {
         let Some(base) = record.filter(|r| r.base.is_none()) else {
             return Ok(None);
         };
