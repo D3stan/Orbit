@@ -2,12 +2,13 @@
 # After Publish.ps1: .\scripts\Test-Package.ps1 [-BinDir .\dist\Orbit] [-ZipPath .\dist\Orbit.zip]
 [CmdletBinding()]
 param(
-    [string]$BinDir = (Join-Path $PSScriptRoot '..\dist\Orbit'),
+    [string]$BinDir,
     [string]$ZipPath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (!$BinDir) { $BinDir = Join-Path $PSScriptRoot '..\dist\Orbit' }
 $user = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this smoke test in a non-elevated PowerShell session.'

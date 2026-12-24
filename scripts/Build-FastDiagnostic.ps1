@@ -7,11 +7,12 @@ Does not start the diagnostic, request elevation or touch any indexes. Output
 stays under target, outside the portable package. Run only by explicit consent.
 #>
 [CmdletBinding()]
-param([string]$BinDir = (Join-Path $PSScriptRoot '..\dist\Orbit'))
+param([string]$BinDir)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if (!$BinDir) { $BinDir = Join-Path $root 'dist\Orbit' }
 $reader = (Get-Item -LiteralPath (Join-Path $BinDir 'orbit-reader.exe')).FullName
 $hash = (Get-FileHash -LiteralPath $reader -Algorithm SHA256).Hash
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
