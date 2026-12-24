@@ -310,6 +310,7 @@ fn repeated_churn_saves_only_a_first_validated_tree_then_forces_a_clean_refresh(
 fn only_confirmed_churn_on_the_same_volume_permits_an_estimate() -> Result<()> {
     for last in [
         at(1),
+        at(39), // Ahead of the baseline start, but behind the captured end.
         Cursor {
             serial: 8,
             ..at(50)

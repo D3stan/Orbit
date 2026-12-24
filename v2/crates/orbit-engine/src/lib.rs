@@ -157,10 +157,10 @@ fn journal_error(error: anyhow::Error) -> anyhow::Error {
 fn delta(
     reader: &mut impl Reader,
     from: Cursor,
+    to: Cursor,
     cancel: &AtomicBool,
-) -> Result<(Vec<Entry>, Vec<i64>, Cursor)> {
+) -> Result<(Vec<Entry>, Vec<i64>)> {
     check(cancel)?;
-    let to = reader.capture(cancel).map_err(journal_error)?;
     ensure!(
         to.serial == from.serial && to.journal_id == from.journal_id,
         Rebuild("The volume or NTFS journal changed. Start a new Fast scan.".into())
@@ -201,7 +201,7 @@ fn delta(
         !missing.contains(&orbit_core::ROOT),
         "Reader could not confirm the volume root"
     );
-    Ok((entries, missing.into_iter().collect(), to))
+    Ok((entries, missing.into_iter().collect()))
 }
 
 fn scan_ntfs(
@@ -214,7 +214,15 @@ fn scan_ntfs(
 ) -> Result<()> {
     if !force && let Some(from) = writer::checkpoint(db)? {
         progress("Reading change journal", 0);
-        match delta(reader, from, cancel) {
+        check(cancel)?;
+        let changes = reader
+            .capture(cancel)
+            .map_err(journal_error)
+            .and_then(|to| {
+                let (entries, deleted) = delta(reader, from, to, cancel)?;
+                Ok((entries, deleted, to))
+            });
+        match changes {
             Ok((entries, deleted, to)) => {
                 check(cancel)?;
                 progress("Updating index", (entries.len() + deleted.len()) as u64);
@@ -288,8 +296,10 @@ fn baseline(
         },
         || {
             let mut session = reader.borrow_mut();
-            match delta(*session, start, cancel) {
-                Ok((changed, deleted, end)) => {
+            check(cancel)?;
+            let end = session.capture(cancel).map_err(journal_error)?;
+            match delta(*session, start, end, cancel) {
+                Ok((changed, deleted)) => {
                     progress.borrow_mut()("Building index", 0);
                     Ok(writer::Replay::Complete {
                         changed,
@@ -306,7 +316,7 @@ fn baseline(
                     ensure!(
                         current.serial == start.serial
                             && current.journal_id == start.journal_id
-                            && current.next_usn >= start.next_usn,
+                            && current.next_usn >= end.next_usn,
                         "The volume or journal changed. No estimate was saved."
                     );
                     progress.borrow_mut()(&format!("{error} Checking the file table"), 0);
