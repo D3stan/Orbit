@@ -29,8 +29,8 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-        FILE_WRITE_DATA, GetDriveTypeW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-        SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
+        FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS,
+        SECURITY_SQOS_PRESENT, WriteFile,
     },
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
@@ -42,12 +42,13 @@ use windows_sys::Win32::{
         Threading::{
             CreateEventW, GetCurrentProcess, GetProcessId, OpenProcessToken, WaitForSingleObject,
         },
-        WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
     },
 };
 
 mod launch;
+mod volume;
 pub(crate) use launch::launch;
+pub(crate) use volume::{VolumeGuid, volume_guid};
 
 const POLL: Duration = Duration::from_millis(50);
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(120);
@@ -73,18 +74,6 @@ unsafe fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
-}
-
-pub(crate) fn ensure_local(letter: u8) -> Result<()> {
-    let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
-    ensure!(
-        matches!(
-            unsafe { GetDriveTypeW(root.as_ptr()) },
-            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK
-        ),
-        "Orbit requires a local drive"
-    );
-    Ok(())
 }
 
 fn process_token() -> io::Result<OwnedHandle> {
