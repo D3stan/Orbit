@@ -87,6 +87,112 @@ fn streams_unsorted_entries_and_stores_full_width_checkpoint() -> Result<()> {
 }
 
 #[test]
+fn full_batches_and_a_short_tail_preserve_file_and_directory_fields() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    let count = 2 * BATCH_ROWS as i64;
+    replace(&mut db, "Z:", Some(CURSOR), &RUN, |emit| {
+        for i in 0..count {
+            emit(Entry {
+                modified_utc: i,
+                reparse: i % 2 == 0,
+                ..file(100 + i, 10, i)
+            })?;
+        }
+        emit(Entry {
+            size: 1 << 40,
+            allocated: 17,
+            ..dir(10, ROOT, "nested")
+        })?;
+        emit(dir(ROOT, ROOT, "."))?;
+        Ok(0)
+    })?;
+    let expected = (
+        (1 << 40) + count * (count - 1) / 2,
+        17 + 4096 * count,
+        count - 1,
+        count,
+    );
+    assert_eq!(totals(&db, ROOT)?, expected);
+    assert_eq!(totals(&db, 10)?, expected);
+    let mut files = db.prepare(
+        "SELECT id,name,reparse,bytes,disk,latest,files FROM nodes WHERE dir=0 ORDER BY id",
+    )?;
+    let mut rows = files.query([])?;
+    for i in 0..count {
+        let row = rows.next()?.unwrap();
+        assert_eq!(row.get::<_, i64>(0)?, 100 + i);
+        assert_eq!(row.get::<_, String>(1)?, format!("file-{}", 100 + i));
+        assert_eq!(row.get::<_, bool>(2)?, i % 2 == 0);
+        assert_eq!(row.get::<_, i64>(3)?, i);
+        assert_eq!(row.get::<_, i64>(4)?, 4096);
+        assert_eq!(row.get::<_, i64>(5)?, i);
+        assert_eq!(row.get::<_, i64>(6)?, 1);
+    }
+    assert!(rows.next()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn duplicate_in_full_or_partial_batch_rolls_back_even_if_producer_ignores_errors() -> Result<()> {
+    let mut db = seed()?;
+    for count in [BATCH_ROWS, BATCH_ROWS + 1, 2 * BATCH_ROWS] {
+        let result = replace(&mut db, "Z:", Some(NEXT), &RUN, |emit| {
+            emit(dir(ROOT, 0, "."))?;
+            for i in 2..count {
+                emit(file(100 + i as i64, ROOT, 1))?;
+            }
+            let _ = emit(dir(ROOT, 0, "duplicate"));
+            Ok(0)
+        });
+        assert!(result.is_err());
+        assert_eq!(checkpoint(&db)?, Some(CURSOR));
+        assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+    }
+    Ok(())
+}
+
+#[test]
+fn large_index_build_restores_connection_settings_even_after_failure() -> Result<()> {
+    let mut db = seed()?;
+    db.execute_batch("PRAGMA cache_size=-98304; PRAGMA threads=1;")?;
+    let settings = |db: &Connection| -> rusqlite::Result<(i64, i64)> {
+        Ok((
+            db.pragma_query_value(None, "cache_size", |r| r.get(0))?,
+            db.pragma_query_value(None, "threads", |r| r.get(0))?,
+        ))
+    };
+    let before = settings(&db)?;
+    let cancel = AtomicBool::new(false);
+    let result = write(&mut db, &cancel, |tx| {
+        load(tx, &cancel, |emit| {
+            emit(dir(ROOT, 0, "."))?;
+            for i in 0..5000 {
+                emit(file(100 + i, ROOT, i))?;
+            }
+            Ok(0)
+        })?;
+        cancel.store(true, Ordering::Relaxed);
+        let error = build_large_indexes(tx, before.0).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        Ok(())
+    });
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(settings(&db)?, before);
+    assert_eq!(checkpoint(&db)?, Some(CURSOR));
+    assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+    db.execute_batch(REPLACE_NODES)?;
+    build_large_indexes(&db, before.0)?;
+    assert_eq!(settings(&db)?, before);
+    Ok(())
+}
+
+#[test]
 fn producer_errors_and_cancellation_preserve_previous_commit() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     assert_eq!(checkpoint(&db)?, None);

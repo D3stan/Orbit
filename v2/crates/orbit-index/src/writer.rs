@@ -1,5 +1,5 @@
 //! Transactional index publication. The producer hands off one record at a time;
-//! only directory accumulators survive the call to `emit`.
+//! the writer retains directory accumulators and one bounded batch of bindings.
 
 mod history;
 mod tree;
@@ -46,6 +46,54 @@ const NODE_VALUES: &str =
     "INTO nodes(id,parent,name,dir,size,allocated,modified,reparse,bytes,disk,latest,files)
      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?5,?6,?7,1-?4)";
 
+const BATCH_ROWS: usize = 32;
+const BINDINGS_PER_ROW: usize = 8;
+
+fn prepare_batch(db: &Connection) -> Result<Statement<'_>> {
+    let rows = ["(?,?,?,?,?,?,?,?)"; BATCH_ROWS].join(",");
+    // SQLite needs no payload bytes to store zero. Reserve four bytes apiece for
+    // directory totals so replacing them during rollup rarely splits a page.
+    // Every directory gets its actual totals before indexes or history are built.
+    const FOUR_BYTE_INT: i64 = 1 << 23;
+    Ok(db.prepare(&format!(
+        "WITH batch(id,parent,name,dir,size,allocated,modified,reparse) AS (VALUES {rows})
+         INSERT INTO nodes(id,parent,name,dir,size,allocated,modified,reparse,bytes,disk,latest,files)
+         SELECT *,iif(dir,{FOUR_BYTE_INT},size),iif(dir,{FOUR_BYTE_INT},allocated),modified,1-dir
+         FROM batch WHERE id IS NOT NULL"
+    ))?)
+}
+
+fn build_indexes(db: &Connection) -> Result<()> {
+    let pragma = |name| db.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+    // Small builds benefit from keeping the table in the writer's page cache.
+    // Exclude pages freed by the previous index when sizing a replacement.
+    let pages = pragma("page_count")? - pragma("freelist_count")?;
+    let cache = pragma("cache_size")?;
+    // A negative cache_size is in KiB. Leave small or page-based settings alone.
+    if cache > -96 * 1024 || pages * pragma("page_size")? <= -cache * 1024 {
+        db.execute_batch(INDEXES)?;
+        return Ok(());
+    }
+    build_large_indexes(db, cache)
+}
+
+fn build_large_indexes(db: &Connection, cache: i64) -> Result<()> {
+    // Each SQLite sorter worker can use a cache-sized buffer. Use smaller
+    // runs for parallel external sorts and keep temp storage file-backed.
+    let threads: i64 = db.pragma_query_value(None, "threads", |r| r.get(0))?;
+    db.pragma_update(None, "cache_size", -32 * 1024)?;
+    let built = db
+        .pragma_update(None, "threads", 2)
+        .and_then(|()| db.execute_batch(INDEXES));
+    // Neither setting is transactional. Restore both even on interruption.
+    let reset_threads = db.pragma_update(None, "threads", threads);
+    let reset_cache = db.pragma_update(None, "cache_size", cache);
+    built?;
+    reset_threads?;
+    reset_cache?;
+    Ok(())
+}
+
 /// Return the journal position of the last committed scan, if available.
 pub fn checkpoint(db: &Connection) -> Result<Option<Cursor>> {
     version(db)?;
@@ -89,7 +137,7 @@ pub fn replace(
             incomplete.is_empty(),
             "Missing parent directory in the index"
         );
-        tx.execute_batch(INDEXES)?;
+        build_indexes(tx)?;
         publish(tx, volume, cursor, skipped)
     })
 }
@@ -109,7 +157,7 @@ pub fn reconcile(
         let (skipped, incomplete) = load(tx, cancel, produce)?;
         // Index creation can take longer than the MFT traversal. Capture the
         // end position after it, and never chase subsequent writes in a loop.
-        tx.execute_batch(INDEXES)?;
+        build_indexes(tx)?;
         check(cancel)?;
         let (changed, deleted, end) = catch_up()?;
         check(cancel)?;
@@ -188,7 +236,8 @@ fn load(
 ) -> Result<(i64, Vec<i64>)> {
     db.execute_batch(REPLACE_NODES)?;
     let mut tree = tree::Tree::default();
-    let mut insert = db.prepare(&format!("INSERT {NODE_VALUES}"))?;
+    let mut insert = prepare_batch(db)?;
+    let mut count = 0;
     // A producer must propagate errors. Poison the stream even if it swallows
     // one, since SQLite can automatically roll back on a write failure.
     let mut failed = false;
@@ -196,7 +245,14 @@ fn load(
         ensure!(!failed, "Index stream already failed");
         failed = true;
         check(cancel)?;
-        put(&mut insert, &entry)?;
+        bind(&mut insert, &entry, count * BINDINGS_PER_ROW)?;
+        count += 1;
+        if count == BATCH_ROWS {
+            insert.raw_execute()?;
+            // Unused slots in a final partial batch must have NULL IDs.
+            insert.clear_bindings();
+            count = 0;
+        }
         tree.record(&entry)?;
         failed = false;
         Ok(())
@@ -204,11 +260,20 @@ fn load(
     ensure!(!failed, "Failed to write the complete index stream");
     ensure!(skipped >= 0, "Invalid skipped count");
     check(cancel)?;
+    if count != 0 {
+        insert.raw_execute()?;
+    }
     let incomplete = tree.roll_up(db, cancel)?;
     Ok((skipped, incomplete))
 }
 
 fn put(insert: &mut Statement<'_>, entry: &Entry) -> Result<()> {
+    bind(insert, entry, 0)?;
+    insert.raw_execute()?;
+    Ok(())
+}
+
+fn bind(insert: &mut Statement<'_>, entry: &Entry, offset: usize) -> Result<()> {
     ensure!(
         entry.id != ROOT || entry.is_directory,
         "Root must be a directory"
@@ -222,16 +287,17 @@ fn put(insert: &mut Statement<'_>, entry: &Entry) -> Result<()> {
         entry.size >= 0 && entry.allocated >= 0,
         "Negative file size"
     );
-    insert.execute(params![
-        entry.id,
+    insert.raw_bind_parameter(offset + 1, entry.id)?;
+    insert.raw_bind_parameter(
+        offset + 2,
         if entry.id == ROOT { 0 } else { entry.parent_id },
-        entry.name,
-        entry.is_directory,
-        entry.size,
-        entry.allocated,
-        entry.modified_utc,
-        entry.reparse,
-    ])?;
+    )?;
+    insert.raw_bind_parameter(offset + 3, &entry.name)?;
+    insert.raw_bind_parameter(offset + 4, entry.is_directory)?;
+    insert.raw_bind_parameter(offset + 5, entry.size)?;
+    insert.raw_bind_parameter(offset + 6, entry.allocated)?;
+    insert.raw_bind_parameter(offset + 7, entry.modified_utc)?;
+    insert.raw_bind_parameter(offset + 8, entry.reparse)?;
     Ok(())
 }
 
