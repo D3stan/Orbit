@@ -307,6 +307,43 @@ fn repeated_churn_saves_only_a_first_validated_tree_then_forces_a_clean_refresh(
 }
 
 #[test]
+fn oversized_replay_can_estimate_but_cancellation_before_rollup_wins() -> Result<()> {
+    for stop in [true, false] {
+        let mut db = Connection::open_in_memory()?;
+        let end = 10 + MAX_SPAN + 1;
+        let mut reader = Mock {
+            cursors: [at(10), at(end), at(end), at(2 * end), at(2 * end)].into(),
+            ..Mock::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut checked = false;
+        let result = scan_ntfs(
+            &mut db,
+            "Q:",
+            &mut reader,
+            false,
+            &cancel,
+            &mut |stage, _| {
+                if stage.ends_with("Checking the file table") {
+                    checked = true;
+                    cancel.store(stop, Ordering::Release);
+                }
+            },
+        );
+        assert!(checked && reader.windows.is_empty());
+        assert_eq!(reader.reads, 2);
+        assert_eq!(writer::checkpoint(&db)?, None);
+        if stop {
+            assert!(result.is_err() && catalog::summary(&db).is_err());
+        } else {
+            result?;
+            assert!(catalog::summary(&db)?.estimated);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn only_confirmed_churn_on_the_same_volume_permits_an_estimate() -> Result<()> {
     for last in [
         at(1),
