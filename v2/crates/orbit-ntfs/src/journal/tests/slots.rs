@@ -84,6 +84,7 @@ fn carries_evidence_across_pages_and_excludes_later_generations_at_the_end() {
                 id: 1,
                 first: 7,
                 last: 7,
+                last_directory: Some(false),
                 deleted: true,
                 structural: true,
                 ..JournalSlot::default()
@@ -93,6 +94,7 @@ fn carries_evidence_across_pages_and_excludes_later_generations_at_the_end() {
                 first: 0x1234,
                 last: 0x1235,
                 directory: true,
+                last_directory: Some(false),
                 reused: true,
                 structural: true,
                 ..JournalSlot::default()
@@ -121,12 +123,33 @@ fn extent_in_a_new_generation_resets_only_the_generation_specific_evidence() {
             first: 5,
             last: 6,
             directory: true,
+            last_directory: None,
             reused: true,
             deleted: false,
             ambiguous: false,
             structural: true,
         }]
     );
+}
+
+#[test]
+fn named_directory_after_reuse_supplies_the_type_across_extent_records() {
+    let old = 5 << 48 | 3;
+    let new = 6 << 48 | 3;
+    let mut volume = Script::default();
+    volume.query(SERIAL, &state_data(0, 0, 2, 4));
+    volume.records(
+        400,
+        &[
+            record(3, 0, old, USN_REASON_FILE_DELETE, false),
+            record(4, 80, new, USN_REASON_DATA_OVERWRITE, false),
+            record(2, 160, new, USN_REASON_FILE_CREATE, true),
+            record(4, 240, new, USN_REASON_DATA_OVERWRITE, false),
+        ],
+    );
+    let slots = read_script(&mut volume);
+    assert_eq!(slots[0].last_directory, Some(true));
+    assert!(slots[0].directory && slots[0].reused && !slots[0].ambiguous);
 }
 
 #[test]
@@ -164,6 +187,7 @@ fn reads_the_sdk_reason_for_each_version_and_never_infers_a_type_from_extents() 
                     first: u16::MAX,
                     last: u16::MAX,
                     directory: major != 4,
+                    last_directory: (major != 4).then_some(true),
                     deleted: reason == USN_REASON_FILE_DELETE,
                     structural,
                     ..JournalSlot::default()
@@ -207,6 +231,7 @@ fn reuse_and_ambiguity_survive_later_records_even_when_the_endpoints_match() {
                 deleted: true,
                 structural: true,
                 directory: true,
+                last_directory: Some(true),
             }],
             "{sequences:?}"
         );
@@ -240,6 +265,7 @@ fn distinguishes_cumulative_reasons_and_extents_from_contradictory_named_evidenc
         volume.records(400, &[record(3, 160, id, reason, directory)]);
         let slots = read_script(&mut volume);
         assert_eq!(slots[0].ambiguous, ambiguous);
+        assert_eq!(slots[0].last_directory, Some(directory));
         assert!(slots[0].directory && slots[0].deleted && slots[0].structural);
         assert!(!slots[0].reused);
     }

@@ -39,6 +39,8 @@ pub struct JournalSlot {
     pub last: u16,
     /// At least one named record was a directory.
     pub directory: bool,
+    /// Type from the final generation's last named record, if any.
+    pub last_directory: Option<bool>,
     /// At least one change of sequence, including a later return to `first`.
     pub reused: bool,
     /// FILE_DELETE was seen for the final generation.
