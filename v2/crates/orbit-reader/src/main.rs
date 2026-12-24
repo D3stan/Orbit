@@ -34,10 +34,14 @@ fn main() -> ExitCode {
             session: Session::open_volume(mount)?,
             capture: Session::capture,
             changed: |device, from, to, cancel| {
-                device.changed(from, to, cancel).map_err(journal_error)
+                device
+                    .journal_slots(from, to, cancel)
+                    .map_err(journal_error)
             },
-            read: |device, cancel, emit| device.read(cancel, emit).map_err(metadata_error),
-            read_many: |device, ids, cancel| device.read_many(ids, cancel).map_err(metadata_error),
+            read: |device, cancel, emit| device.read_ntfs(cancel, emit).map_err(metadata_error),
+            read_many: |device, ids, cancel| {
+                device.read_many_ntfs(ids, cancel).map_err(metadata_error)
+            },
         })
     }) {
         Ok(()) => ExitCode::SUCCESS,

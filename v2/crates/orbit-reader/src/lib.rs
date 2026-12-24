@@ -2,7 +2,7 @@
 //! requests UAC consent. Dropping a session closes its sole pipe connection.
 
 use anyhow::{Result, bail, ensure};
-use orbit_core::{Cursor, Entry};
+use orbit_core::{Cursor, JournalSlot, NtfsEntry};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
@@ -213,28 +213,34 @@ impl Client {
         })
     }
 
-    pub fn changed(&mut self, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
+    /// Complete evidence for the interval, in strictly increasing MFT slot order.
+    pub fn changed(
+        &mut self,
+        from: Cursor,
+        to: Cursor,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<JournalSlot>> {
         ensure!(
             protocol::valid_interval(from, to),
             "Invalid or oversized NTFS journal interval"
         );
         self.request(Packet::Changed(from, to), cancel, |response| {
-            let Packet::Ids(ids) = response else {
-                bail!("Expected NTFS record numbers")
+            let Packet::Slots(slots) = response else {
+                bail!("Expected NTFS journal slots")
             };
-            Ok(Some(ids))
+            Ok(Some(slots))
         })
     }
 
     pub fn read(
         &mut self,
         cancel: &AtomicBool,
-        emit: &mut dyn FnMut(Entry) -> Result<()>,
+        emit: &mut dyn FnMut(NtfsEntry) -> Result<()>,
     ) -> Result<()> {
         self.entries(Packet::Read, cancel, emit)
     }
 
-    pub fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>> {
+    pub fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<NtfsEntry>> {
         check_cancel(cancel)?;
         protocol::check_ids(ids)?;
         let mut entries = Vec::with_capacity(ids.len());
@@ -250,7 +256,7 @@ impl Client {
         &mut self,
         command: Packet,
         cancel: &AtomicBool,
-        emit: &mut dyn FnMut(Entry) -> Result<()>,
+        emit: &mut dyn FnMut(NtfsEntry) -> Result<()>,
     ) -> Result<()> {
         self.request(command, cancel, |response| match response {
             Packet::End => Ok(Some(())),
@@ -272,13 +278,17 @@ impl Client {
         check_cancel(cancel)?;
         bail!("NTFS scans require Windows")
     }
-    pub fn changed(&mut self, _: Cursor, _: Cursor, _: &AtomicBool) -> Result<Vec<i64>> {
+    pub fn changed(&mut self, _: Cursor, _: Cursor, _: &AtomicBool) -> Result<Vec<JournalSlot>> {
         bail!("NTFS scans require Windows")
     }
-    pub fn read(&mut self, _: &AtomicBool, _: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
+    pub fn read(
+        &mut self,
+        _: &AtomicBool,
+        _: &mut dyn FnMut(NtfsEntry) -> Result<()>,
+    ) -> Result<()> {
         bail!("NTFS scans require Windows")
     }
-    pub fn read_many(&mut self, _: &[i64], _: &AtomicBool) -> Result<Vec<Entry>> {
+    pub fn read_many(&mut self, _: &[i64], _: &AtomicBool) -> Result<Vec<NtfsEntry>> {
         bail!("NTFS scans require Windows")
     }
 }

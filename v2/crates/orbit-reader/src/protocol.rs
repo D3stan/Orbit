@@ -3,14 +3,17 @@
 
 use crate::JournalChurn;
 use anyhow::{Context, Result, bail, ensure};
-use orbit_core::{Cursor, Entry, InvalidJournal};
+use orbit_core::{Cursor, Entry, InvalidJournal, JournalSlot, NtfsEntry};
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const MAX_ID: i64 = 0x0000_ffff_ffff_ffff;
 const MAX_JOURNAL: i64 = 256 * 1024 * 1024;
 pub(crate) const MAX_IDS: usize = 100_000;
 pub(crate) const MAX_ENTRIES: usize = 512;
-const MAX_PAYLOAD: usize = 1 + MAX_IDS * 8;
+// One complete journal reply is the largest frame: opcode, then a record
+// number, two sequences and a flag byte per slot. No native struct padding.
+const SLOT_BYTES: usize = 8 + 2 + 2 + 1;
+const MAX_PAYLOAD: usize = 1 + MAX_IDS * SLOT_BYTES;
 
 pub(crate) fn drive(value: &str) -> Result<String> {
     ensure!(
@@ -36,6 +39,30 @@ fn check_id(id: i64) -> Result<()> {
 pub(crate) fn check_ids(ids: &[i64]) -> Result<()> {
     ensure!(ids.len() <= MAX_IDS, "Too many NTFS record numbers");
     ids.iter().copied().try_for_each(check_id)
+}
+
+pub(crate) fn check_slots(slots: &[JournalSlot]) -> Result<()> {
+    ensure!(slots.len() <= MAX_IDS, "Too many NTFS journal slots");
+    let mut previous = -1;
+    for slot in slots {
+        check_id(slot.id)?;
+        ensure!(
+            slot.id > previous,
+            "Unordered or duplicate NTFS journal slot"
+        );
+        previous = slot.id;
+        // A sequence change may return to the starting value. Such a wrap,
+        // a regression or an unknown sequence must never look conclusive.
+        let unknown = slot.first == 0 || slot.last == 0;
+        let wrapped = slot.reused && slot.last <= slot.first;
+        ensure!(
+            (slot.first == slot.last || slot.reused)
+                && (!(unknown || wrapped) || slot.ambiguous)
+                && (!slot.deleted || slot.structural),
+            "Inconsistent NTFS journal evidence"
+        );
+    }
+    Ok(())
 }
 
 fn check_entry(entry: &Entry) -> Result<()> {
@@ -83,8 +110,8 @@ pub(crate) enum Packet {
     Read,
     ReadMany(Vec<i64>),
     Checkpoint(Cursor),
-    Ids(Vec<i64>),
-    Entries(Vec<Entry>),
+    Slots(Vec<JournalSlot>),
+    Entries(Vec<NtfsEntry>),
     End,
     JournalUnavailable(u32),
     Failure(Stage, u32),
@@ -105,13 +132,9 @@ impl Packet {
                 put_cursor(&mut out, *to);
             }
             Self::Read => out.push(4),
-            Self::ReadMany(ids) | Self::Ids(ids) => {
+            Self::ReadMany(ids) => {
                 check_ids(ids)?;
-                out.push(if matches!(self, Self::ReadMany(_)) {
-                    5
-                } else {
-                    7
-                });
+                out.push(5);
                 out.reserve(ids.len() * 8);
                 for id in ids {
                     out.extend(id.to_le_bytes());
@@ -121,6 +144,23 @@ impl Packet {
                 out.push(6);
                 put_cursor(&mut out, *cursor);
             }
+            Self::Slots(slots) => {
+                check_slots(slots)?;
+                out.push(7);
+                out.reserve(slots.len() * SLOT_BYTES);
+                for slot in slots {
+                    out.extend(slot.id.to_le_bytes());
+                    out.extend(slot.first.to_le_bytes());
+                    out.extend(slot.last.to_le_bytes());
+                    out.push(
+                        u8::from(slot.directory)
+                            | (u8::from(slot.reused) << 1)
+                            | (u8::from(slot.deleted) << 2)
+                            | (u8::from(slot.ambiguous) << 3)
+                            | (u8::from(slot.structural) << 4),
+                    );
+                }
+            }
             Self::Entries(entries) => {
                 ensure!(
                     (1..=MAX_ENTRIES).contains(&entries.len()),
@@ -128,10 +168,13 @@ impl Packet {
                 );
                 out.push(8);
                 out.reserve(entries.len() * 80);
-                for entry in entries {
+                for record in entries {
+                    let entry = &record.entry;
                     check_entry(entry)?;
                     out.extend(entry.id.to_le_bytes());
                     out.extend(entry.parent_id.to_le_bytes());
+                    out.extend(record.sequence.to_le_bytes());
+                    out.extend(record.parent_sequence.to_le_bytes());
                     out.extend(entry.size.to_le_bytes());
                     out.extend(entry.allocated.to_le_bytes());
                     out.extend(entry.modified_utc.to_le_bytes());
@@ -190,7 +233,7 @@ impl Packet {
             2 => Self::Capture,
             3 => Self::Changed(cursor(&mut data)?, cursor(&mut data)?),
             4 => Self::Read,
-            5 | 7 => {
+            5 => {
                 ensure!(
                     data.len().is_multiple_of(8) && data.len() / 8 <= MAX_IDS,
                     "Invalid ID list"
@@ -201,13 +244,35 @@ impl Packet {
                     check_id(id)?;
                     ids.push(id);
                 }
-                if code == 5 {
-                    Self::ReadMany(ids)
-                } else {
-                    Self::Ids(ids)
-                }
+                Self::ReadMany(ids)
             }
             6 => Self::Checkpoint(cursor(&mut data)?),
+            7 => {
+                ensure!(
+                    data.len().is_multiple_of(SLOT_BYTES) && data.len() / SLOT_BYTES <= MAX_IDS,
+                    "Invalid NTFS journal slot list"
+                );
+                let mut slots = Vec::with_capacity(data.len() / SLOT_BYTES);
+                while !data.is_empty() {
+                    let id = i64::from_le_bytes(take(&mut data)?);
+                    let first = u16::from_le_bytes(take(&mut data)?);
+                    let last = u16::from_le_bytes(take(&mut data)?);
+                    let [flags] = take(&mut data)?;
+                    ensure!(flags & !0x1f == 0, "Invalid NTFS journal flags");
+                    slots.push(JournalSlot {
+                        id,
+                        first,
+                        last,
+                        directory: flags & 1 != 0,
+                        reused: flags & 2 != 0,
+                        deleted: flags & 4 != 0,
+                        ambiguous: flags & 8 != 0,
+                        structural: flags & 16 != 0,
+                    });
+                }
+                check_slots(&slots)?;
+                Self::Slots(slots)
+            }
             8 => {
                 ensure!(!data.is_empty(), "Empty NTFS entry batch");
                 let mut entries = Vec::with_capacity(MAX_ENTRIES);
@@ -215,6 +280,8 @@ impl Packet {
                     ensure!(entries.len() < MAX_ENTRIES, "Oversized NTFS entry batch");
                     let id = i64::from_le_bytes(take(&mut data)?);
                     let parent_id = i64::from_le_bytes(take(&mut data)?);
+                    let sequence = u16::from_le_bytes(take(&mut data)?);
+                    let parent_sequence = u16::from_le_bytes(take(&mut data)?);
                     let size = i64::from_le_bytes(take(&mut data)?);
                     let allocated = i64::from_le_bytes(take(&mut data)?);
                     let modified_utc = i64::from_le_bytes(take(&mut data)?);
@@ -240,7 +307,11 @@ impl Packet {
                         reparse: flags & 2 != 0,
                     };
                     check_entry(&entry)?;
-                    entries.push(entry);
+                    entries.push(NtfsEntry {
+                        entry,
+                        sequence,
+                        parent_sequence,
+                    });
                 }
                 Self::Entries(entries)
             }
@@ -314,16 +385,20 @@ mod tests {
         Packet::receive(|target| Ok(bytes.read_exact(target)?))
     }
 
-    fn sample() -> Entry {
-        Entry {
-            id: MAX_ID,
-            parent_id: 5,
-            name: "ø日🌒".into(),
-            is_directory: false,
-            size: i64::MAX,
-            allocated: 4096,
-            modified_utc: -512,
-            reparse: true,
+    fn sample() -> NtfsEntry {
+        NtfsEntry {
+            entry: Entry {
+                id: MAX_ID,
+                parent_id: 5,
+                name: "ø日🌒".into(),
+                is_directory: false,
+                size: i64::MAX,
+                allocated: 4096,
+                modified_utc: -512,
+                reparse: true,
+            },
+            sequence: u16::MAX,
+            parent_sequence: 0x1234,
         }
     }
 
@@ -403,7 +478,17 @@ mod tests {
             Packet::Read,
             Packet::ReadMany(vec![0, 5, MAX_ID]),
             Packet::Checkpoint(c),
-            Packet::Ids(vec![]),
+            Packet::Slots(vec![]),
+            Packet::Slots(vec![JournalSlot {
+                id: MAX_ID,
+                first: 1,
+                last: u16::MAX,
+                directory: true,
+                reused: true,
+                deleted: true,
+                ambiguous: false,
+                structural: true,
+            }]),
             Packet::Entries(vec![sample(), sample()]),
             Packet::End,
             Packet::JournalUnavailable(0),
@@ -441,23 +526,22 @@ mod tests {
     #[test]
     fn only_single_components_cross_the_pipe() {
         for name in ["", ".", "..", "a/b", r"a\b", "a\0b", "a:b"] {
-            let entry = Entry {
-                name: name.into(),
-                ..sample()
-            };
+            let mut entry = sample();
+            entry.entry.name = name.into();
             assert!(Packet::Entries(vec![entry]).encode().is_err());
         }
-        let root = Entry {
+        let mut root = sample();
+        root.entry = Entry {
             name: ".".into(),
             id: orbit_core::ROOT,
             parent_id: 0,
             is_directory: true,
-            ..sample()
+            ..root.entry
         };
         let frame = Packet::Entries(vec![root]).encode().unwrap();
         assert!(receive(&frame).is_ok());
         let mut frame = Packet::Entries(vec![sample()]).encode().unwrap();
-        let first = frame.len() - sample().name.len();
+        let first = frame.len() - sample().entry.name.len();
         frame[first..].fill(b'\\');
         assert!(receive(&frame).is_err());
     }
@@ -509,16 +593,16 @@ mod tests {
             assert!(Packet::decode(&frame).is_err());
             assert!(Packet::ReadMany(vec![invalid]).encode().is_err());
         }
-        let maximum = Packet::Ids(vec![MAX_ID; MAX_IDS]);
+        let maximum = Packet::ReadMany(vec![MAX_ID; MAX_IDS]);
         assert_eq!(receive(&maximum.encode().unwrap()).unwrap(), maximum);
-        assert!(Packet::Ids(vec![0; MAX_IDS + 1]).encode().is_err());
+        assert!(Packet::ReadMany(vec![0; MAX_IDS + 1]).encode().is_err());
         assert!(
             Packet::Entries(vec![sample(); MAX_ENTRIES + 1])
                 .encode()
                 .is_err()
         );
         let mut entry = sample();
-        entry.name = "🌒".repeat(128);
+        entry.entry.name = "🌒".repeat(128);
         assert!(Packet::Entries(vec![entry]).encode().is_err());
         let mut frame = Packet::Entries(vec![sample()]).encode().unwrap();
         *frame.last_mut().unwrap() = 255;

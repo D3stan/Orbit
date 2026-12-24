@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Client, JournalUnavailable, protocol::MAX_IDS, windows::test_pair};
+use orbit_core::Entry;
 use std::thread;
 
 mod recovery;
@@ -15,16 +16,32 @@ const CURSOR: Cursor = Cursor {
 };
 const COUNT: usize = 2 * MAX_ENTRIES + 1;
 
-fn entry(id: i64) -> Entry {
-    Entry {
+fn entry(id: i64) -> NtfsEntry {
+    NtfsEntry {
+        entry: Entry {
+            id,
+            parent_id: 5,
+            name: "日".repeat(255),
+            is_directory: false,
+            size: 14,
+            allocated: 0,
+            modified_utc: 90,
+            reparse: false,
+        },
+        sequence: id as u16,
+        parent_sequence: 0xabcd,
+    }
+}
+
+fn slot(id: i64) -> JournalSlot {
+    JournalSlot {
         id,
-        parent_id: 5,
-        name: "日".repeat(255),
-        is_directory: false,
-        size: 14,
-        allocated: 0,
-        modified_utc: 90,
-        reparse: false,
+        first: 1,
+        last: 2,
+        directory: true,
+        reused: true,
+        structural: true,
+        ..Default::default()
     }
 }
 
@@ -42,7 +59,7 @@ fn mock() -> Mock {
             assert_eq!(*drive, DRIVE);
             assert_eq!(from, CURSOR);
             assert_eq!(to, CURSOR);
-            Ok((0..MAX_IDS as i64).collect())
+            Ok((0..MAX_IDS as i64).map(slot).collect())
         },
         read: |drive, _, emit| {
             assert_eq!(*drive, DRIVE);
@@ -137,8 +154,9 @@ fn metadata_round_trips_in_bounded_batches_on_one_connection() -> Result<()> {
     let (mut client, worker) = session(mock())?;
     assert_eq!(client.drive(), DRIVE);
     let from = client.capture()?;
-    let ids = client.changed(from, CURSOR, &cancel)?;
-    assert_eq!(ids.len(), MAX_IDS);
+    let slots = client.changed(from, CURSOR, &cancel)?;
+    assert!(slots.iter().copied().eq((0..MAX_IDS as i64).map(slot)));
+    let ids: Vec<_> = slots.iter().map(|s| s.id).collect();
     assert_eq!(client.read_many(&ids, &cancel)?, [entry(0), entry(1)]);
     let mut count = 0;
     client.read(&cancel, &mut |e| {
@@ -157,7 +175,7 @@ fn journal_failures_allow_same_session_fallback() -> Result<()> {
     let mut metadata = mock();
     metadata.capture =
         |_, _| Err(anyhow::Error::new(JournalUnavailable).context("private diagnostic"));
-    metadata.changed = |_, _, _, _| Ok(vec![0; MAX_IDS + 1]);
+    metadata.changed = |_, _, _, _| Ok((0..=MAX_IDS as i64).map(slot).collect());
     let (mut client, worker) = session(metadata)?;
     let cancel = AtomicBool::new(false);
     let error = client.capture().unwrap_err();
@@ -210,7 +228,7 @@ fn invalid_requests_never_reach_a_metadata_provider() -> Result<()> {
     for command in [
         Packet::End,
         Packet::Hello(b'Q'),
-        Packet::Ids(vec![]),
+        Packet::Slots(vec![]),
         Packet::Failure(Stage::Read, 0),
         Packet::JournalChurn(JournalChurn::Trimmed),
         Packet::TreeChanged,

@@ -216,10 +216,9 @@ fn failed_writes_cannot_be_followed_by_recovery_or_completion_frames() {
 fn invalid_entries_fail_before_any_part_of_the_frame_is_written() -> Result<()> {
     let mut metadata = mock();
     metadata.read = |_, _, emit| {
-        emit(Entry {
-            name: PRIVATE.into(),
-            ..entry(0)
-        })
+        let mut invalid = entry(0);
+        invalid.entry.name = PRIVATE.into();
+        emit(invalid)
     };
     let (mut client, worker) = session(metadata)?;
     let error = client
