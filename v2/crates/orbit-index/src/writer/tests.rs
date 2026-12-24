@@ -284,6 +284,83 @@ fn takes_daily_snapshots_expires_old_rows_and_resets_reassigned_drives() -> Resu
 }
 
 #[test]
+fn standard_history_requires_the_same_root_serial_and_scan_type() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    let standard = |db: &mut Connection, volume: &str, serial| {
+        replace_standard(db, volume, &RUN, |emit| {
+            emit(dir(ROOT, 0, "."))?;
+            Ok((7, serial))
+        })
+    };
+    let days = |db: &Connection| {
+        db.query_row("SELECT count(DISTINCT day) FROM history", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+
+    standard(&mut db, "Z:", u32::MAX)?;
+    assert_eq!(checkpoint(&db)?, None);
+    let summary = crate::catalog::summary(&db)?;
+    assert!(!summary.journal);
+    assert_eq!(summary.skipped, 7);
+    assert_eq!(
+        db.query_row(
+            "SELECT serial FROM meta WHERE journal IS NULL AND usn IS NULL",
+            [],
+            |r| r.get::<_, String>(0),
+        )?,
+        "standard:4294967295"
+    );
+
+    db.execute("UPDATE history SET day=day-1", [])?;
+    standard(&mut db, "Z:", u32::MAX)?;
+    assert_eq!(days(&db)?, 2);
+    standard(&mut db, "Z:", 1234)?;
+    assert_eq!(days(&db)?, 1);
+    db.execute("UPDATE history SET day=day-1", [])?;
+    standard(&mut db, "Y:", 1234)?;
+    assert_eq!(days(&db)?, 1);
+
+    // A journal serial with matching digits and a legacy NULL serial must
+    // both start fresh history when switching to or from a standard scan.
+    let same_digits = Cursor {
+        serial: 1234,
+        ..CURSOR
+    };
+    for cursor in [Some(same_digits), None] {
+        db.execute("UPDATE history SET day=day-1", [])?;
+        replace(&mut db, "Y:", cursor, &RUN, |emit| {
+            emit(dir(ROOT, 0, "."))?;
+            Ok(0)
+        })?;
+        assert_eq!(days(&db)?, 1);
+        assert_eq!(checkpoint(&db)?, cursor);
+        db.execute("UPDATE history SET day=day-1", [])?;
+        standard(&mut db, "Y:", 1234)?;
+        assert_eq!(days(&db)?, 1);
+        assert_eq!(checkpoint(&db)?, None);
+        assert!(!crate::catalog::summary(&db)?.journal);
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelled_standard_scan_preserves_the_previous_index_and_identity() -> Result<()> {
+    let mut db = seed()?;
+    let cancel = AtomicBool::new(false);
+    let result = replace_standard(&mut db, "Z:", &cancel, |emit| {
+        emit(dir(ROOT, 0, "."))?;
+        cancel.store(true, Ordering::Relaxed);
+        Ok((0, 1234))
+    });
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(checkpoint(&db)?, Some(CURSOR));
+    assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+    assert_eq!(path(&db, 12)?.as_deref(), Some(r"Z:\A\nested"));
+    Ok(())
+}
+
+#[test]
 fn replay_repairs_missing_parent_and_only_final_tree_is_visible() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("synthetic.sqlite");
