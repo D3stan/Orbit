@@ -138,6 +138,41 @@ impl<'a> Record<'a> {
 mod tests {
     use super::*;
     use crate::ROOT;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE,
+    };
+
+    #[test]
+    fn both_directory_classes_preserve_logical_and_allocated_bytes() -> Result<()> {
+        const GIB: i64 = 1 << 30;
+        // Encode the documented Win32 layouts independently of the decoder.
+        for (with_ids, name_start) in [(true, 52), (false, 34)] {
+            for (name, attrs, size, allocated) in [
+                ("pagefile.sys", 0, 42 * GIB, 56 * GIB),
+                ("sparse", FILE_ATTRIBUTE_SPARSE_FILE, 1 << 40, 0),
+                ("compressed", FILE_ATTRIBUTE_COMPRESSED, 5 * GIB + 1, 4096),
+                ("large", 0, i64::MAX - 4096, i64::MAX - 4095),
+            ] {
+                let mut words = vec![0; name_start];
+                words[28] = attrs as u16;
+                words[30] = (name.len() * 2) as u16;
+                if with_ids {
+                    words[48] = 193;
+                }
+                for (start, value) in [(20, size), (24, allocated)] {
+                    for i in 0..4 {
+                        words[start + i] = (value >> (16 * i)) as u16;
+                    }
+                }
+                words.extend(name.encode_utf16());
+                let record = Record::take(&mut words.as_slice(), with_ids)?;
+                let entry = record.entry(ROOT, &mut HashSet::new()).unwrap();
+                assert_eq!(entry.name, name);
+                assert_eq!((entry.size, entry.allocated), (size, allocated));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn decodes_offsets_sizes_times_and_ntfs_links() -> Result<()> {
