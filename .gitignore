@@ -1,14 +1,10 @@
-bin/
-obj/
 dist/
-*.user
 *.sqlite*
-.vs/
 target/
 node_modules/
 *.tsbuildinfo
-v2/desktop/src-tauri/gen/
-v2/desktop/.vite/
+/desktop/src-tauri/gen/
+/desktop/.vite/
 *.db-wal
 *.db-shm
 *.db

@@ -7,3 +7,6 @@
 *.json text eol=lf
 *.ico binary
 *.png binary
+*.gif binary
+*.mp4 binary
+*.jpg binary
