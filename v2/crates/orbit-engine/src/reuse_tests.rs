@@ -102,6 +102,7 @@ struct Volume<'a> {
     fence: Cursor,
     fence_after: Option<i64>,
     tail: Vec<JournalSlot>,
+    extended: Option<Vec<JournalSlot>>,
     requested: Vec<i64>,
     fault: Option<(i64, Fault)>,
 }
@@ -122,6 +123,7 @@ impl<'a> Volume<'a> {
             fence: END,
             fence_after: None,
             tail: vec![],
+            extended: None,
             requested: vec![],
             fault: None,
         }
@@ -162,7 +164,10 @@ impl Reader for Volume<'_> {
         // A fresh replay after interference is allowed, but fails here: the
         // first batch alone cannot justify publishing either endpoint.
         if from == START && to == POST {
-            bail!("Journal disconnected during replay");
+            return self
+                .extended
+                .take()
+                .context("Journal disconnected during replay");
         }
         if from == START {
             assert_eq!(to, self.end);
@@ -539,6 +544,31 @@ fn post_read_replacement_or_interference_invalidates_the_repair() -> Result<()> 
             });
             assert_rejected(&before, &mut reader)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn extending_replay_covers_new_arrivals_before_advancing_the_checkpoint() -> Result<()> {
+    let before = original();
+    let after = [
+        root(),
+        dir(NEW, TOP, "moved again"),
+        file((21, 2), NEW, "new child", 3),
+        file((22, 4), NEW, "created after original end", 1),
+    ];
+    let expected = snapshot(&clean(&after, POST)?)?;
+    let arrival = change((22, 4), false);
+    for stream in [None, Some(before.as_slice())] {
+        let mut db = clean(&before, START)?;
+        let mut reader = Volume::new(stream, &after, &[collision()]);
+        reader.fence = POST;
+        reader.tail = vec![change(NEW, true), arrival];
+        reader.extended = Some(vec![collision(), arrival]);
+        reader.run(&mut db)?;
+        assert_eq!(snapshot(&db)?, expected);
+        assert!(reader.extended.is_none());
+        assert_eq!(reader.requested.iter().filter(|&&id| id == 20).count(), 2);
     }
     Ok(())
 }

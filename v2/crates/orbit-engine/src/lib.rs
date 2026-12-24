@@ -1,18 +1,21 @@
 //! The unprivileged scan coordinator. One independent producer and one transactional
 //! SQLite writer per root. The elevated worker never receives a database path.
 use anyhow::{Context, Result, bail, ensure};
-use orbit_core::{Cursor, Entry, Summary, folder};
+use orbit_core::{Cursor, JournalSlot, NtfsEntry, Summary, folder};
 use orbit_index::{catalog, storage, writer};
 use orbit_reader::{Client, JournalChurn, JournalUnavailable, TreeChanged, require_unprivileged};
 use rusqlite::Connection;
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
     fs::{File, OpenOptions},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
+mod replay;
+
+#[cfg(test)]
+mod reuse_tests;
 #[cfg(test)]
 mod tests;
 
@@ -27,12 +30,17 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 
 trait Reader {
     fn capture(&mut self, cancel: &AtomicBool) -> Result<Cursor>;
-    fn changed(&mut self, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>>;
-    fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>>;
+    fn changed(
+        &mut self,
+        from: Cursor,
+        to: Cursor,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<JournalSlot>>;
+    fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<NtfsEntry>>;
     fn read(
         &mut self,
         cancel: &AtomicBool,
-        emit: &mut dyn FnMut(Entry) -> Result<()>,
+        emit: &mut dyn FnMut(NtfsEntry) -> Result<()>,
     ) -> Result<()>;
 }
 
@@ -40,16 +48,21 @@ impl Reader for Client {
     fn capture(&mut self, cancel: &AtomicBool) -> Result<Cursor> {
         self.capture_cancellable(cancel)
     }
-    fn changed(&mut self, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
+    fn changed(
+        &mut self,
+        from: Cursor,
+        to: Cursor,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<JournalSlot>> {
         Client::changed(self, from, to, cancel)
     }
-    fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>> {
+    fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<NtfsEntry>> {
         Client::read_many(self, ids, cancel)
     }
     fn read(
         &mut self,
         cancel: &AtomicBool,
-        emit: &mut dyn FnMut(Entry) -> Result<()>,
+        emit: &mut dyn FnMut(NtfsEntry) -> Result<()>,
     ) -> Result<()> {
         Client::read(self, cancel, emit)
     }
@@ -154,56 +167,6 @@ fn journal_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn delta(
-    reader: &mut impl Reader,
-    from: Cursor,
-    to: Cursor,
-    cancel: &AtomicBool,
-) -> Result<(Vec<Entry>, Vec<i64>)> {
-    check(cancel)?;
-    ensure!(
-        to.serial == from.serial && to.journal_id == from.journal_id,
-        Rebuild("The volume or NTFS journal changed. Start a new Fast scan.".into())
-    );
-    ensure!(
-        from.next_usn >= 0 && to.next_usn >= from.next_usn,
-        Rebuild("The NTFS journal moved backwards. Start a new Fast scan.".into())
-    );
-    if to.next_usn - from.next_usn > MAX_SPAN {
-        return Err(
-            anyhow::Error::new(JournalChurn::TooManyChanges).context(Rebuild(
-                "The NTFS journal interval exceeded 256 MiB.".into(),
-            )),
-        );
-    }
-    let ids = reader.changed(from, to, cancel).map_err(journal_error)?;
-    ensure!(ids.len() <= MAX_CHANGES, "Oversized reader response");
-    ensure!(
-        ids.windows(2).all(|pair| pair[0] < pair[1]),
-        "Reader returned unordered or duplicate journal slots"
-    );
-    check(cancel)?;
-    let entries = if ids.is_empty() {
-        vec![]
-    } else {
-        reader.read_many(&ids, cancel)?
-    };
-    check(cancel)?;
-    // Only a complete, successful read can establish that a record is now absent.
-    let mut missing: BTreeSet<_> = ids.into_iter().collect();
-    for entry in &entries {
-        ensure!(
-            missing.remove(&entry.id),
-            "Reader returned an unexpected ID"
-        );
-    }
-    ensure!(
-        !missing.contains(&orbit_core::ROOT),
-        "Reader could not confirm the volume root"
-    );
-    Ok((entries, missing.into_iter().collect()))
-}
-
 fn scan_ntfs(
     db: &mut Connection,
     volume: &str,
@@ -212,22 +175,28 @@ fn scan_ntfs(
     cancel: &AtomicBool,
     progress: &mut Progress<'_>,
 ) -> Result<()> {
-    if !force && let Some(from) = writer::checkpoint(db)? {
+    if !force && let Some(from) = writer::ntfs_checkpoint(db)? {
         progress("Reading change journal", 0);
         check(cancel)?;
-        let changes = reader
-            .capture(cancel)
-            .map_err(journal_error)
-            .and_then(|to| {
-                let (entries, deleted) = delta(reader, from, to, cancel)?;
-                Ok((entries, deleted, to))
-            });
+        let mut latest = from;
+        let changes = replay::collect(
+            reader,
+            &writer::Prior::saved(db)?,
+            from,
+            &mut latest,
+            cancel,
+            progress,
+        );
         match changes {
-            Ok((entries, deleted, to)) => {
+            Ok(replay::Delta {
+                changed,
+                deleted,
+                end,
+            }) => {
                 check(cancel)?;
-                progress("Updating index", (entries.len() + deleted.len()) as u64);
+                progress("Updating index", (changed.len() + deleted.len()) as u64);
                 check(cancel)?;
-                match writer::update(db, &entries, &deleted, to, cancel) {
+                match writer::update_ntfs(db, &changed, &deleted, end, cancel) {
                     Ok(()) => return Ok(()),
                     Err(error) if error.is::<rusqlite::Error>() => return Err(error),
                     Err(_) => check(cancel)?,
@@ -273,7 +242,7 @@ fn baseline(
     // The writer invokes these closures sequentially in one transaction.
     let reader = RefCell::new(reader);
     let progress = RefCell::new(progress);
-    writer::reconcile_live(
+    writer::reconcile_ntfs(
         db,
         volume,
         start,
@@ -294,14 +263,26 @@ fn baseline(
             progress.borrow_mut()("Reconciling changes", count);
             Ok(0)
         },
-        || {
+        |prior| {
             let mut session = reader.borrow_mut();
             check(cancel)?;
-            let end = session.capture(cancel).map_err(journal_error)?;
-            match delta(*session, start, end, cancel) {
-                Ok((changed, deleted)) => {
+            let mut latest = start;
+            let changes = replay::collect(
+                *session,
+                prior,
+                start,
+                &mut latest,
+                cancel,
+                *progress.borrow_mut(),
+            );
+            match changes {
+                Ok(replay::Delta {
+                    changed,
+                    deleted,
+                    end,
+                }) => {
                     progress.borrow_mut()("Building index", 0);
-                    Ok(writer::Replay::Complete {
+                    Ok(writer::NtfsReplay::Complete {
                         changed,
                         deleted,
                         end,
@@ -316,11 +297,11 @@ fn baseline(
                     ensure!(
                         current.serial == start.serial
                             && current.journal_id == start.journal_id
-                            && current.next_usn >= end.next_usn,
+                            && current.next_usn >= latest.next_usn,
                         "The volume or journal changed. No estimate was saved."
                     );
                     progress.borrow_mut()(&format!("{error} Checking the file table"), 0);
-                    Ok(writer::Replay::Busy)
+                    Ok(writer::NtfsReplay::Busy)
                 }
                 Err(error) => Err(error),
             }

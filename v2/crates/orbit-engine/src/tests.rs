@@ -1,5 +1,5 @@
 use super::*;
-use orbit_core::ROOT;
+use orbit_core::{Entry, ROOT};
 use std::collections::VecDeque;
 
 fn at(next_usn: i64) -> Cursor {
@@ -10,20 +10,24 @@ fn at(next_usn: i64) -> Cursor {
     }
 }
 
-fn record(id: i64, size: i64) -> Entry {
-    Entry {
-        id,
-        parent_id: if id == ROOT { 0 } else { ROOT },
-        name: if id == ROOT {
-            ".".into()
-        } else {
-            format!("{id}.bin")
+fn record(id: i64, size: i64) -> NtfsEntry {
+    NtfsEntry {
+        sequence: 1,
+        parent_sequence: u16::from(id != ROOT),
+        entry: Entry {
+            id,
+            parent_id: if id == ROOT { 0 } else { ROOT },
+            name: if id == ROOT {
+                ".".into()
+            } else {
+                format!("{id}.bin")
+            },
+            is_directory: id == ROOT,
+            size,
+            allocated: size,
+            modified_utc: 123,
+            reparse: false,
         },
-        is_directory: id == ROOT,
-        size,
-        allocated: size,
-        modified_utc: 123,
-        reparse: false,
     }
 }
 
@@ -37,7 +41,7 @@ struct Mock {
     tree_races: usize,
     reread_race: bool,
     dirty: Vec<i64>,
-    changes: Vec<Entry>,
+    changes: Vec<NtfsEntry>,
     disconnected: bool,
     journal_transport_failed: bool,
 }
@@ -48,7 +52,7 @@ impl Reader for Mock {
         self.cursors.pop_front().context("No journal available")
     }
 
-    fn changed(&mut self, from: Cursor, to: Cursor, _: &AtomicBool) -> Result<Vec<i64>> {
+    fn changed(&mut self, from: Cursor, to: Cursor, _: &AtomicBool) -> Result<Vec<JournalSlot>> {
         self.windows.push((from.next_usn, to.next_usn));
         ensure!(!self.journal_transport_failed, "Reader disconnected");
         if self.expired > 0 {
@@ -58,10 +62,19 @@ impl Reader for Mock {
         if let Some(reason) = &self.churn {
             return Err((*reason).into());
         }
-        Ok(self.dirty.clone())
+        Ok(self
+            .dirty
+            .iter()
+            .map(|&id| JournalSlot {
+                id,
+                first: 1,
+                last: 1,
+                ..Default::default()
+            })
+            .collect())
     }
 
-    fn read_many(&mut self, ids: &[i64], _: &AtomicBool) -> Result<Vec<Entry>> {
+    fn read_many(&mut self, ids: &[i64], _: &AtomicBool) -> Result<Vec<NtfsEntry>> {
         assert_eq!(ids, self.dirty);
         ensure!(!self.disconnected, "Reader disconnected");
         if std::mem::take(&mut self.reread_race) {
@@ -70,7 +83,11 @@ impl Reader for Mock {
         Ok(self.changes.clone())
     }
 
-    fn read(&mut self, _: &AtomicBool, emit: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
+    fn read(
+        &mut self,
+        _: &AtomicBool,
+        emit: &mut dyn FnMut(NtfsEntry) -> Result<()>,
+    ) -> Result<()> {
         self.reads += 1;
         emit(record(ROOT, 0))?;
         emit(record(42, 30))?;
@@ -139,7 +156,7 @@ fn standard_first_store_supports_private_replacement() -> Result<()> {
     assert!(!dir.exists());
     let (lock, mut db) = open_for_scan(VOLUME, false)?;
     writer::replace_standard(&mut db, VOLUME, &AtomicBool::new(false), |emit| {
-        emit(record(ROOT, 0))?;
+        emit(record(ROOT, 0).entry)?;
         Ok((0, 7))
     })?;
     assert!(open_for_scan(VOLUME, true).is_err());
@@ -208,7 +225,7 @@ fn journal_transport_failure_never_retries_or_publishes() -> Result<()> {
 fn publishes_baseline_plus_changed_and_missing_records() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     let mut reader = Mock {
-        cursors: [at(10), at(20), at(20), at(30)].into(),
+        cursors: [at(10), at(20), at(20), at(20), at(30), at(30)].into(),
         dirty: vec![42, 43, 44],
         changes: vec![record(44, 2), record(42, 5)],
         ..Mock::default()
@@ -406,8 +423,9 @@ fn verified_tree_races_can_restart_once_but_partial_reads_never_become_estimates
         ..Mock::default()
     };
     run(&mut db, &mut reader, false)?;
-    assert_eq!(reader.reads, 1);
-    assert_eq!(writer::checkpoint(&db)?, Some(at(40)));
+    assert_eq!(reader.reads, 0);
+    assert_eq!(reader.windows, [(10, 20), (10, 30), (30, 40)]);
+    assert_eq!(writer::checkpoint(&db)?, Some(at(30)));
     assert_eq!(catalog::summary(&db)?.bytes, 110);
     Ok(())
 }
@@ -442,7 +460,7 @@ fn incomplete_and_unexpected_responses_never_delete_records() -> Result<()> {
 fn cancellation_between_read_and_commit_keeps_old_snapshot() -> Result<()> {
     let mut db = seeded()?;
     let mut r = Mock {
-        cursors: [at(20)].into(),
+        cursors: [at(20), at(20)].into(),
         dirty: vec![42],
         ..Mock::default()
     };
