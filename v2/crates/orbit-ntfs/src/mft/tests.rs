@@ -494,11 +494,67 @@ fn invalid_mapping_pairs_and_incomplete_reads_fail() {
     ];
     for pairs in cases {
         disk.set(0, 1, [extent(DATA, 25600, 25600, 0, 49, pairs)]);
+        disk.requests.clear();
         assert!(disk.read().is_err(), "pairs {pairs:?}");
+        assert_eq!(
+            disk.requests,
+            [0],
+            "bad mapping reached the scan: {pairs:?}"
+        );
     }
     disk.set(0, 1, [extent(DATA, 25600, 25600, 0, 49, &[0x11, 50, 40])]);
     disk.short_read = true;
     assert!(disk.read().is_err());
+}
+
+#[test]
+fn validates_attribute_bounds_and_limits_metadata_reads() {
+    let mut disk = Disk::new(512, 1024, 512);
+    let mut bad_name = name("bad");
+    put(&mut bad_name, 16, u32::MAX.to_le_bytes());
+    let mut bad_stream = named(DATA, &[], "ads");
+    put(&mut bad_stream, 10, u16::MAX.to_le_bytes());
+    let mut no_physical_size = special_data(1, 4096, 0, 1, 4096);
+    no_physical_size[32] = 64;
+    let oversized = 64 * 1024 * 1024 + 1;
+    for attr in [
+        bad_name,
+        bad_stream,
+        no_physical_size,
+        extent(DATA, 0, 0, 1, 1, &[]), // Continuation without VCN 0.
+        extent(ATTRIBUTE_LIST, oversized, oversized, 0, 0, &[0x11, 1, 6]),
+        resident(ATTRIBUTE_LIST, &[0; 5]),
+        resident(STANDARD_INFO, &[0; 35]),
+    ] {
+        disk.set(17, 1, [name("base"), attr]);
+        assert!(disk.many(&[17]).is_err());
+    }
+}
+
+#[test]
+fn validates_usa_before_mutation_and_accepts_legacy_record_headers() -> Result<()> {
+    let mut disk = Disk::new(512, 1024, 512);
+    disk.set(17, 1, [name("legacy")]);
+    let original = disk.records[&17].clone();
+    for (pos, value) in [
+        (4, 41),
+        (4, 52),
+        (6, 1),
+        (6, u16::MAX),
+        (20, 49),
+        (20, 1024),
+        (44, 18),
+    ] {
+        disk.records.insert(17, original.clone());
+        put(disk.edit(17), pos, value.to_le_bytes());
+        assert!(disk.many(&[17]).is_err());
+    }
+    disk.records.insert(17, original);
+    let legacy = disk.edit(17);
+    legacy.copy_within(48..54, 42);
+    legacy[4] = 42;
+    assert_eq!(disk.many(&[17])?[0].name, "legacy");
+    Ok(())
 }
 
 #[test]
