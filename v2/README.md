@@ -7,13 +7,15 @@ Orbit shows where disk space goes and how folder sizes change over time. This Ru
 1. Use a build from a source you trust. **This preview is unsigned.** The desktop app requires the Microsoft Edge WebView2 Runtime.
 2. Extract the package to a local directory on a fixed drive. Keep all four executables together: `orbit-desktop.exe`, `orbit-reader.exe` (elevated helper), `orbit-mcp.exe` (optional MCP server) and `orbit-cli.exe` (command line).
 3. Open `orbit-desktop.exe` as a regular user. Select a drive and choose **Standard scan**, or press `Ctrl+O` to choose a local folder. Choosing a new folder starts a Standard scan. Check **Skipped**: inaccessible items can leave totals incomplete.
-4. Browse the map or search the index. Logical size measures file length; allocated size measures space used on disk. Results reflect the last successful scan or update.
+4. Browse the map or search the index. Logical size measures file length; allocated size measures space used on disk. Open **Settings** with the gear at the top right or `Ctrl+,`. **Get started** walks through a first scan. **Display** saves your default map and can remember panel visibility and map height on this PC.
 
 **Fast mode and monitoring are experimental.** Both require a whole NTFS drive, your explicit approval, Windows administrator consent (UAC) for `orbit-reader.exe`, and a readable USN change journal. The helper can see metadata outside your usual access rights. Approve it only for a drive you’re authorized to inspect. If the journal resets or too many changes accumulate, Orbit may rebuild the index. If the journal is unreadable or you decline elevation, use a standard scan.
 
 The desktop checks that the reader matches the one built with it. Fast options are hidden when that check fails. Keep both files in the same trusted directory, away from junctions and links. The check cannot verify the publisher of an unsigned package. The desktop, CLI and MCP server refuse to run as administrator.
 
 Monitoring is off by default. When enabled, Orbit reuses the approved reader and checks for changes once a minute until you stop it or close the desktop. A failed refresh or cancellation before commit leaves the previous snapshot available. Activity after the captured journal boundary can appear in the next refresh. The live filesystem is never frozen.
+
+**If the drive is busy:** Orbit reads the whole file table, then checks for changes before building the search indexes. It can retry once on the approved drive. If the journal loses changes, hits a replay limit or reports a reused directory record on that last attempt, a first scan can still show a **local estimate**. This requires a complete, validated file table. Sizes and paths may be stale. No busy folders are deliberately excluded. Estimates have no journal checkpoint, do not enter comparison history, and are unavailable to monitoring and MCP. Press `F5` to request another full scan. If there was already a saved scan, Orbit keeps it instead. Incomplete reads, storage failures and cancelled scans cannot produce an estimate.
 
 ## Explore a scan
 
@@ -46,7 +48,15 @@ The default store requires private permissions on a fixed local NTFS drive. To u
 
 ### Optional MCP access
 
-**No roots are shared by default.** Scan each root first, then configure your MCP client to launch `orbit-mcp.exe` with one `--share` per indexed root. For example, from the package directory:
+**No roots are shared by default.** The Model Context Protocol (MCP) server lets a connected agent query saved scans. It cannot start a scan, request elevation, open file contents or change your files.
+
+1. Scan a specific folder or drive. Open **Settings → MCP setup** and select the exact scans to share. Leaving everything unchecked generates a configuration that shares nothing.
+2. For a Fast index, review **Allow Fast indexes**. This permission applies to all selected locations, including future Fast scans that replace a Standard scan. Use separate server configurations to isolate permissions.
+3. Click **Generate configuration**. Choose **OpenCode v2** or **Generic MCP**, then **Copy configuration**. The generated JSON uses the executable next to the running desktop and includes `ORBIT_V2_INDEX_DIR` if set. Keep the package in that location or regenerate the configuration after moving it.
+4. In OpenCode v2, merge the `orbit` entry into `mcp.servers` in `opencode.json`. Other clients using `mcpServers` can use the generic entry. Keep existing servers. Paste the full JSON only into an empty configuration. Save and reload the client if required. For OpenCode, `opencode mcp list` shows the connection status.
+5. Ask: “Use `orbit_volumes` to list the scans I shared.” Check that only the intended roots appear. Then try “Use `orbit_largest` to show the ten largest files in my shared folder.” For comparisons, `orbit_growth` needs history on different UTC days. Remove the client entry or its `--share` arguments and reload the client to revoke access. Closing Settings clears the wizard selections; it cannot change a configuration you already copied.
+
+To configure a client manually, launch `orbit-mcp.exe` over standard input/output with one `--share` per indexed root. For example, from the package directory:
 
 ```powershell
 .\orbit-mcp.exe --share 'C:\Projects' --share 'D:\Photos'
@@ -68,4 +78,4 @@ On Windows x64 with stable Rust (MSVC via rustup), Visual Studio C++ Build Tools
 
 The publish script builds the React interface, packages the Rust executables in `dist/Orbit-v2` and creates `dist/Orbit-v2.zip`. It embeds the packaged reader's SHA-256 digest in the Tauri desktop. The smoke tests use temporary files without elevation. For development, run `cargo test --workspace --locked` in `v2` after building the frontend. See the [integration contracts](CONTRACTS.md) and [desktop preview tests](scripts/preview/README.md) in a source checkout.
 
-**Preview limits:** Live elevated MFT reads, journal replay, UAC and sustained monitoring still need controlled Windows validation. The package is unsigned. Use Standard for routine evaluation.
+**Preview limits:** This build is unsigned. Fast mode still needs testing across Windows versions, NTFS layouts and sustained monitoring workloads. Use Standard for routine evaluation.
