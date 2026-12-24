@@ -3,13 +3,15 @@ use crate::ROOT;
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     process::Command,
     sync::atomic::Ordering,
     time::{Duration, UNIX_EPOCH},
 };
 use tempfile::tempdir;
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+};
 
 fn collect(root: &Path) -> Result<(i64, Vec<Entry>)> {
     let mut rows = Vec::new();
@@ -110,6 +112,31 @@ fn inaccessible_child_counts_once_and_bad_roots_fail() -> Result<()> {
     let (skipped, rows) = collect(root)?;
     assert_eq!((skipped, rows.len()), (1, 3));
     assert!(rows.iter().any(|r| r.name == "visible"));
+    Ok(())
+}
+
+#[test]
+fn counts_a_vanished_child_and_reports_the_root_volume() -> Result<()> {
+    let sandbox = tempdir()?;
+    let root = sandbox.path();
+    let handle = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the directory handle and writable output remain live during the call.
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let child = root.join("gone");
+    fs::create_dir(&child)?;
+    let result = scan_with_serial(root, &AtomicBool::new(false), &mut |entry| {
+        if entry.name == "gone" {
+            fs::remove_dir(&child)?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(result, (1, info.dwVolumeSerialNumber));
     Ok(())
 }
 

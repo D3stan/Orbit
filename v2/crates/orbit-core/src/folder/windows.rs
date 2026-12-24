@@ -14,8 +14,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
-        INVALID_HANDLE_VALUE,
+        ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND,
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES,
+        ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
+        ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -76,8 +78,8 @@ struct Directory {
 }
 
 impl Directory {
-    fn open(path: &[u16]) -> Result<Self> {
-        ensure!(path.last() == Some(&0), "Expected a terminated path");
+    fn open(path: &[u16]) -> io::Result<Self> {
+        assert_eq!(path.last(), Some(&0));
         // SAFETY: path is NUL terminated and alive for the synchronous call.
         // No write access, no privilege adjustment, never open a link target.
         let raw = unsafe {
@@ -92,29 +94,24 @@ impl Directory {
             )
         };
         if raw == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: we own this fresh, successful CreateFileW result exactly once.
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: valid live handle and writable output struct.
         if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error());
         }
-        // Check on the actual enumeration handle, including after a rename or
-        // replacement between seeing a child and taking it off the stack.
-        ensure!(
-            info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
-            "Expected a directory"
-        );
-        ensure!(
-            info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "Choose the target folder directly. Orbit cannot scan through a junction or folder link."
-        );
         Ok(Self { handle, info })
     }
 
-    fn ntfs(&self) -> bool {
+    fn plain_directory(&self) -> bool {
+        self.info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            == FILE_ATTRIBUTE_DIRECTORY
+    }
+
+    fn ntfs(&self) -> io::Result<bool> {
         let mut fs = [0; 64];
         // SAFETY: fs has the stated capacity in UTF-16 units; unused outputs are optional.
         let ok = unsafe {
@@ -129,7 +126,14 @@ impl Directory {
                 fs.len() as u32,
             )
         };
-        ok != 0 && String::from_utf16_lossy(&fs[..5]).eq_ignore_ascii_case("NTFS\0")
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if !unsupported(&error) {
+                return Err(error);
+            }
+            return Ok(false);
+        }
+        Ok(String::from_utf16_lossy(&fs[..5]).eq_ignore_ascii_case("NTFS\0"))
     }
 
     fn id(&self) -> i64 {
@@ -177,11 +181,29 @@ fn unsupported(error: &io::Error) -> bool {
     )
 }
 
+// Only a local denial or a disappearing child is a partial success. In
+// particular, never let a device failure turn a refresh into mass deletions.
+fn skippable(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|n| n as u32),
+        Some(
+            ERROR_ACCESS_DENIED
+                | ERROR_PRIVILEGE_NOT_HELD
+                | ERROR_SHARING_VIOLATION
+                | ERROR_LOCK_VIOLATION
+                | ERROR_FILE_NOT_FOUND
+                | ERROR_PATH_NOT_FOUND
+                | ERROR_DELETE_PENDING
+                | ERROR_DIRECTORY
+        )
+    )
+}
+
 pub(super) fn scan(
     path: &Path,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(Entry) -> Result<()>,
-) -> Result<i64> {
+) -> Result<(i64, u32)> {
     check(cancel)?;
     let (mut path, name) = root_path(path)?;
     // A mapped network drive also has a drive letter. Check the volume type
@@ -194,7 +216,11 @@ pub(super) fn scan(
         "Choose a local drive or folder"
     );
     let mut dir = Directory::open(&path)?;
-    let ntfs = dir.ntfs();
+    ensure!(
+        dir.plain_directory(),
+        "Choose a directory directly. Orbit cannot scan through a junction or folder link."
+    );
+    let ntfs = dir.ntfs()?;
     let serial = dir.info.dwVolumeSerialNumber;
     let last_write = dir.info.ftLastWriteTime;
     let ticks = (i64::from(last_write.dwHighDateTime) << 32) | i64::from(last_write.dwLowDateTime);
@@ -228,10 +254,11 @@ pub(super) fn scan(
                     continue;
                 }
                 Err(e) if parent == ROOT => return Err(e).context("Cannot list the root folder"),
-                Err(_) => {
+                Err(e) if skippable(&e) => {
                     skipped += 1;
                     break;
                 }
+                Err(e) => return Err(e).context("Cannot list a subfolder"),
             }
             let mut remaining = buffer.0.as_slice();
             while !remaining.is_empty() {
@@ -250,13 +277,21 @@ pub(super) fn scan(
         loop {
             check(cancel)?;
             let Some((id, next)) = pending.pop() else {
-                return Ok(skipped);
+                return Ok((skipped, serial));
             };
-            // Refuse a different volume or a substituted NTFS directory.
-            if let Ok(child) = Directory::open(&next)
-                && child.info.dwVolumeSerialNumber == serial
-                && (id > RECORD_MASK || child.id() == id)
-            {
+            let child = match Directory::open(&next) {
+                Ok(child) => child,
+                Err(e) if skippable(&e) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(e) => return Err(e).context("Cannot open a subfolder"),
+            };
+            ensure!(
+                child.info.dwVolumeSerialNumber == serial,
+                "The scan volume changed"
+            );
+            if child.plain_directory() && (id > RECORD_MASK || child.id() == id) {
                 path = next;
                 parent = id;
                 dir = child;
@@ -270,6 +305,45 @@ pub(super) fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::{
+        ERROR_CRC, ERROR_DEVICE_NOT_CONNECTED, ERROR_DISK_CORRUPT, ERROR_INVALID_HANDLE,
+        ERROR_IO_DEVICE, ERROR_MEDIA_CHANGED, ERROR_NO_MEDIA_IN_DRIVE, ERROR_NOT_READY,
+    };
+
+    #[test]
+    fn skips_only_local_child_failures() {
+        for code in [
+            ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND,
+            ERROR_ACCESS_DENIED,
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+            ERROR_DIRECTORY,
+            ERROR_DELETE_PENDING,
+        ] {
+            assert!(
+                skippable(&io::Error::from_raw_os_error(code as i32)),
+                "{code}"
+            );
+        }
+        for code in [
+            ERROR_DEVICE_NOT_CONNECTED,
+            ERROR_NOT_READY,
+            ERROR_IO_DEVICE,
+            ERROR_NO_MEDIA_IN_DRIVE,
+            ERROR_MEDIA_CHANGED,
+            ERROR_CRC,
+            ERROR_DISK_CORRUPT,
+            ERROR_INVALID_HANDLE,
+            ERROR_NOT_SUPPORTED,
+        ] {
+            assert!(
+                !skippable(&io::Error::from_raw_os_error(code as i32)),
+                "{code}"
+            );
+        }
+        assert!(!skippable(&io::Error::other("unclassified failure")));
+    }
 
     #[test]
     fn builds_absolute_verbatim_paths_without_following_links() -> Result<()> {
