@@ -65,8 +65,9 @@ function ChangeRow({ change, root, largest }: { change: Change; root: boolean; l
   );
 }
 
-function Changes({ history, volume }: { history: Comparison; volume: string }) {
-  const { changes, baselineDay, currentDay } = history;
+type Result = { history: Comparison } | { error: string };
+
+function Changes({ result, volume, retry }: { result?: Result; volume: string; retry: () => void }) {
   const group = useId();
   const search = useRef<HTMLInputElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -74,6 +75,28 @@ function Changes({ history, volume }: { history: Comparison; volume: string }) {
   const [filter, setFilter] = useState<typeof directions[number]>('All changes');
   const [minimum, setMinimum] = useState(0);
   const [sort, setSort] = useState<{ key: SortKey; ascending: boolean }>();
+
+  useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [query, filter, minimum, sort, result]);
+
+  if (!result) return <div className="cmp-message" role="status">
+    <LoaderCircle className="cmp-loader" size={26} /><h3>Reading scan history…</h3>
+  </div>;
+  if ('error' in result) return <div className="cmp-message" role="alert">
+    <CircleAlert size={32} /><h3>Couldn’t read scan history</h3><p>{result.error}</p>
+    <button type="button" className="cmp-action" onClick={retry}>Try again</button>
+  </div>;
+  const { currentDay, baselineDay, changes } = result.history;
+  if (currentDay <= 0) return <div className="cmp-message" role="status">
+    <History size={32} /><h3>No scan history yet</h3>
+    <p>Scan this location on two different UTC days to compare folder sizes.</p>
+  </div>;
+  if (baselineDay <= 0 || baselineDay >= currentDay) return <div className="cmp-message" role="status">
+    <CalendarDays size={32} /><h3>One more scan day needed</h3>
+    <p>The latest scan was {dateLabel(currentDay)} UTC. Scan this location again on a later UTC day to compare folder sizes.</p>
+  </div>;
+
   const root = normalize(volume);
   // A parent already includes its children. Only the scan root can give a total.
   const overall = changes.find(row => normalize(row.path) === root);
@@ -81,17 +104,13 @@ function Changes({ history, volume }: { history: Comparison; volume: string }) {
   const text = query.trim().replaceAll('/', '\\').toLowerCase();
   const rows = changes.filter(row =>
     (filter === 'All changes' || (filter === 'Grew' ? row.delta > 0 : row.delta < 0)) &&
-    Math.abs(row.delta) >= minimum && (!text || normalize(row.path).includes(text)));
+    Math.abs(row.delta) >= minimum && (!text || displayPath(normalize(row.path)).includes(text)));
   if (sort) {
     const { key, ascending } = sort;
     rows.sort((a, b) => (ascending ? 1 : -1) * (key === 'path'
       ? a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: 'base' })
       : a[key] - b[key]));
   }
-
-  useLayoutEffect(() => {
-    if (scroll.current) scroll.current.scrollTop = 0;
-  }, [query, filter, minimum, sort, history]);
 
   function heading(key: SortKey) {
     const active = sort?.key === key;
@@ -173,8 +192,6 @@ function Changes({ history, volume }: { history: Comparison; volume: string }) {
   </>;
 }
 
-type Result = { history: Comparison } | { error: string };
-
 export default function Compare({ volume, onClose }: { volume: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const title = useId();
@@ -218,27 +235,9 @@ export default function Compare({ volume, onClose }: { volume: string; onClose: 
     }
   }
 
-  function content() {
-    if (!result) return <div className="cmp-message" role="status">
-      <LoaderCircle className="cmp-loader" size={26} /><h3>Reading scan history…</h3>
-    </div>;
-    if ('error' in result) return <div className="cmp-message" role="alert">
-      <CircleAlert size={32} /><h3>Couldn’t read scan history</h3><p>{result.error}</p>
-      <button type="button" className="cmp-action" onClick={() => {
-        dialog.current?.querySelector<HTMLInputElement>('input:checked')?.focus();
-        setAttempt(attempt + 1);
-      }}>Try again</button>
-    </div>;
-    const { currentDay, baselineDay } = result.history;
-    if (currentDay <= 0) return <div className="cmp-message" role="status">
-      <History size={32} /><h3>No scan history yet</h3>
-      <p>Scan this location on two different UTC days to compare folder sizes.</p>
-    </div>;
-    if (baselineDay <= 0 || baselineDay >= currentDay) return <div className="cmp-message" role="status">
-      <CalendarDays size={32} /><h3>One more scan day needed</h3>
-      <p>The latest scan was {dateLabel(currentDay)} UTC. Scan this location again on a later UTC day to compare folder sizes.</p>
-    </div>;
-    return <Changes history={result.history} volume={volume} />;
+  function retry() {
+    dialog.current?.querySelector<HTMLInputElement>('input:checked')?.focus();
+    setAttempt(attempt + 1);
   }
 
   return createPortal(
@@ -262,7 +261,7 @@ export default function Compare({ volume, onClose }: { volume: string; onClose: 
             <X size={18} />
           </button>
         </header>
-        {content()}
+        <Changes key={volume} result={result} volume={volume} retry={retry} />
       </div>
     </dialog>, document.body,
   );
