@@ -201,7 +201,7 @@ pub(super) struct Fields {
 
 impl Fields {
     pub(super) fn collect(&mut self, record: &Record<'_>, geo: Geometry) -> Result<()> {
-        let id = record.base.unwrap_or(record.reference).id();
+        let owner = record.base.unwrap_or(record.reference);
         let mut attrs = record.attributes();
         while let Some((kind, value)) = attrs.next()? {
             match (kind, value) {
@@ -212,7 +212,7 @@ impl Fields {
                     self.reparse |= u32_at(v, 32)? & 0x400 != 0;
                     self.has_info = true;
                 }
-                (FILE_NAME, Value::Resident(v)) => self.file_name(v, id)?,
+                (FILE_NAME, Value::Resident(v)) => self.file_name(v, owner)?,
                 (STANDARD_INFO | FILE_NAME, _) => {
                     bail!("Nonresident NTFS name or standard information")
                 }
@@ -231,7 +231,7 @@ impl Fields {
         Ok(())
     }
 
-    fn file_name(&mut self, value: &[u8], id: i64) -> Result<()> {
+    fn file_name(&mut self, value: &[u8], owner: FileRef) -> Result<()> {
         ensure!(value.len() >= 66, "Truncated NTFS file name");
         // Count a hard-linked file once. First name wins among equally ranked
         // links; prefer Win32 over POSIX over a short DOS alias.
@@ -242,22 +242,31 @@ impl Fields {
             _ => bail!("Invalid NTFS name namespace"),
         };
         let len = 2 * value[64] as usize;
-        let parent = FileRef::read(value, 0)?.id();
+        let id = owner.id();
+        let parent = FileRef::read(value, 0)?;
         ensure!(
-            len != 0 && len <= value.len() - 66 && (id == ROOT || (parent != id && parent != 0)),
+            len != 0
+                && len <= value.len() - 66
+                && (id == ROOT || (parent.id() != id && parent.id() != 0)),
             "Invalid NTFS name or parent for record {id}"
         );
+        if id == ROOT && parent.id() == ROOT && parent.sequence() != 0 {
+            ensure!(parent == owner, "Stale NTFS root reference");
+        }
         if rank > self.rank {
             let units = value[66..66 + len]
-                .chunks_exact(2)
-                .map(|w| u16::from_le_bytes([w[0], w[1]]));
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes);
             self.name = Some(
                 char::decode_utf16(units)
                     .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
                     .collect(),
             );
             self.rank = rank;
-            self.parent_id = parent;
+            self.parent_id = parent.id();
             if !self.has_info {
                 self.modified = i64_at(value, 16)?;
             }

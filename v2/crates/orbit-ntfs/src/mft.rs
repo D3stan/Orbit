@@ -1,12 +1,18 @@
 //! Read-only access to the NTFS master file table. IDs are record numbers; the
 //! sequence in a file reference is used to detect reuse, never as part of an ID.
 
+#[cfg(windows)]
+mod native;
 mod record;
 mod runs;
+mod volume;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
+use orbit_core::Entry;
+
+use volume::{Device, Volume};
 
 const ID_MASK: i64 = 0x0000_ffff_ffff_ffff;
 const STANDARD_INFO: u32 = 0x10;
@@ -14,6 +20,44 @@ const ATTRIBUTE_LIST: u32 = 0x20;
 const FILE_NAME: u32 = 0x30;
 const DATA: u32 = 0x80;
 const REPARSE_POINT: u32 = 0xc0;
+
+/// Stream one entry per named, in-use base record in file-number order.
+pub fn read(
+    drive: &str,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(Entry) -> Result<()>,
+) -> Result<()> {
+    check_cancel(cancel)?;
+    let mut device = open(drive)?;
+    Volume::new(&mut *device, cancel)?.read(emit)
+}
+
+/// Fetch changed records on one handle, omitting missing and extension records.
+pub fn read_many(drive: &str, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>> {
+    check_cancel(cancel)?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        ids.iter().all(|id| (0..=ID_MASK).contains(id)),
+        "Invalid NTFS record number"
+    );
+    let mut device = open(drive)?;
+    Volume::new(&mut *device, cancel)?.read_many(ids)
+}
+
+fn open(drive: &str) -> Result<Box<dyn Device>> {
+    ensure!(
+        matches!(drive.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':']),
+        "Expected a Windows drive letter such as C:"
+    );
+    #[cfg(windows)]
+    {
+        Ok(Box::new(native::VolumeHandle::open(drive)?))
+    }
+    #[cfg(not(windows))]
+    anyhow::bail!("NTFS volume access requires Windows")
+}
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "MFT read cancelled");
