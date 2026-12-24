@@ -16,8 +16,9 @@ import { useCatalog, type ScanRequest } from './useCatalog';
 import { useFolder, type Place } from './useFolder';
 import './app.css';
 
-function Split({ map, children }: { map: ReactNode; children: ReactNode }) {
-  const [percent, setPercent] = useState(56);
+function Split({ map, children, percent, setPercent }: {
+  map: ReactNode; children: ReactNode; percent: number; setPercent: (value: number) => void;
+}) {
   function resize(value: number) { setPercent(Math.min(77, Math.max(25, Math.round(value)))); }
   return <div className="split" style={{ gridTemplateRows: `minmax(110px, ${percent}fr) 5px minmax(142px, ${100 - percent}fr)` }}>
     <div className="map-host">{map}</div>
@@ -46,7 +47,7 @@ function ConfirmScan({ request, switching, onClose, onStart }: {
     {fast && <>
       <h3 className="permission"><ShieldAlert size={18} />Administrator access required</h3>
       <p>Orbit will request permission to read the file table on {volume} and index names, paths, dates and sizes, including those in protected folders. Your Windows account and any connected MCP clients can read the index.</p>
-      <p>{watch ? 'The elevated reader will stay open to check for changes until you stop monitoring or close Orbit.' : 'The elevated reader will close when the scan finishes.'}</p>
+      <p>{watch ? 'The elevated reader will check for changes every minute until you stop monitoring or close Orbit.' : 'The elevated reader will close when the scan finishes.'}</p>
     </>}
     {switching && <p className="switch-warning">Switching scan methods resets the drive’s comparison history{fast ? '.' : ' and journal checkpoint. Protected folders may be skipped.'}</p>}
     <footer><button className="action" onClick={onClose}>Cancel</button>
@@ -71,6 +72,7 @@ export default function App() {
   const { catalog, loading, notice, setNotice, active, refresh, start, stop } = useCatalog();
   const [history, setHistory] = useState<{ places: Place[]; index: number }>({ places: [], index: -1 });
   const [mode, setMode] = useState<MapMode>('sunburst');
+  const [split, setSplit] = useState(56);
   const [review, setReview] = useState<Saved[]>([]);
   const [modal, setModal] = useState<'review' | 'compare' | 'options' | ScanRequest>();
   const [picking, setPicking] = useState(false);
@@ -180,11 +182,12 @@ export default function App() {
 
   const crumbs = useRef<HTMLElement>(null);
   useEffect(() => { if (crumbs.current) crumbs.current.scrollLeft = crumbs.current.scrollWidth; }, [folder, left, right]);
-  const monitoring = active?.watch && active.updated && !active.progress;
   const progress = active?.progress;
+  const monitoring = active?.watch && active.updated && (!progress || /^monitoring/i.test(progress.stage));
   const localScan = active?.volume === volume;
-  const scanText = active?.stopping ? 'Stopping…' : progress ? `${progress.stage}${progress.count ? ` · ${number(progress.count)} entries` : '…'}` :
-    monitoring ? `Monitoring · Updated ${date(active.updated!.scanned)}` : active?.fast ? 'Waiting for Windows approval…' : 'Starting scan…';
+  const scanText = active?.stopping ? 'Stopping…' : monitoring ? `Monitoring · Updated ${date(active.updated!.scanned)}` :
+    progress ? `${progress.stage}${progress.count ? ` · ${number(progress.count)} entries` : '…'}` :
+    active?.fast ? 'Waiting for administrator approval…' : 'Starting scan…';
   return <div className={`orbit-shell${left ? ' has-left' : ''}${right ? ' has-right' : ''}`}>
     {((narrow && left) || (compact && right)) && <button className="scrim" aria-label="Close panel" onClick={hideDrawers} />}
     {left && <Sidebar catalog={catalog} volume={volume} onChoose={choose} count={review.length}
@@ -202,11 +205,11 @@ export default function App() {
         {active ? <button title={active.watch ? 'Stop monitoring' : 'Stop scan'} disabled={active.stopping} onClick={stop}><Square size={14} fill="currentColor" /></button> :
           <button title="Refresh scan (F5)" disabled={!volume || picking} onClick={rescan}><RefreshCw /></button>}
         <button className="scan-menu" title="Scan options" disabled={!volume || busy} onClick={() => setModal('options')}><ChevronDown /></button>
-        <button title="Compare daily scans" disabled={!summary} onClick={() => setModal('compare')}><Columns2 /></button>
+        <button title="Compare daily scans" aria-label="Compare daily scans" disabled={!summary} onClick={() => setModal('compare')}><Columns2 /></button>
       </div>
       <div className="tool-group modes">
-        <button title="Sunburst" disabled={!summary} aria-pressed={mode === 'sunburst'} onClick={() => setMode('sunburst')}><ChartPie /></button>
-        <button title="Treemap" disabled={!summary} aria-pressed={mode === 'treemap'} onClick={() => setMode('treemap')}><LayoutDashboard /></button>
+        <button title="Sunburst" aria-label="Sunburst" disabled={!summary} aria-pressed={mode === 'sunburst'} onClick={() => setMode('sunburst')}><ChartPie /></button>
+        <button title="Treemap" aria-label="Treemap" disabled={!summary} aria-pressed={mode === 'treemap'} onClick={() => setMode('treemap')}><LayoutDashboard /></button>
       </div>
       <button className="icon-button" title="Toggle inspector" aria-pressed={right} onClick={() => { setRight(!right); if (narrow) setLeft(false); }}><PanelRight /></button>
     </header>
@@ -221,6 +224,7 @@ export default function App() {
           <nav className="breadcrumbs" ref={crumbs} aria-label="Folder path">
             {folder?.ancestors.map((item, i) => <span key={item.id}>
               {i > 0 && <ChevronRight size={12} />}
+              {i > 0 && folder.ancestors[i - 1].id !== item.parentId && <>…<ChevronRight size={12} /></>}
               <button className="truncate" title={item.path} aria-current={root?.id === item.id} onClick={() => open(item)}>
                 {item.id === ROOT ? label : item.name}
               </button>
@@ -243,7 +247,7 @@ export default function App() {
       {error ? <div className="center-message"><CircleAlert /><p>{error}</p><button className="action" onClick={retry}>Retry</button>
         <button className="action" onClick={() => choose(volume)}>Open scan root</button></div> :
         loading || (summary && !folder) ? <div className="center-message"><LoaderCircle className="spinner" />{summary ? 'Reading index…' : 'Loading locations…'}</div> :
-        summary && folder ? <Split map={folder.root.bytes > 0 && folder.items.length ?
+        summary && folder ? <Split percent={split} setPercent={setSplit} map={folder.root.bytes > 0 && folder.items.length ?
           <DiskMap root={folder.root} items={folder.items} mode={mode} selectedId={selected?.id} onSelect={select} onOpen={open} onUp={up} /> :
           <div className="center-message"><FolderOpen /><h2>No measured data</h2><p>This folder is empty or its contents could not be read.</p></div>}>
           <Contents key={`${volume}|${folder.root.id}`} summary={summary} parent={folder.root.id} colors={folder.colors}
@@ -251,7 +255,7 @@ export default function App() {
         </Split> : <Overview {...{ volume, drive }} drives={catalog.drives} disabled={busy} onChoose={choose} onPick={pick} onScan={() => request()} />}
     </main>
     {right && <aside className="inspector" aria-label={summary ? 'Inspector' : 'Scan options'}>
-      {summary && root && selected ? <Inspector item={selected} root={root} summary={summary} drive={drive} saved={!!saved}
+      {summary && folder && selected ? <Inspector item={selected} root={folder.root} items={folder.items} summary={summary} drive={drive} saved={!!saved}
         onSave={() => saved ? remove(saved) : setReview(old => [...old, { item: selected, volume }])} onOpen={open} onError={setNotice} /> :
         !summary ? <ScanPanel {...options} /> : <div className="center-message">{error ? 'Inspector unavailable' : 'Reading details…'}</div>}
     </aside>}

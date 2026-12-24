@@ -17,11 +17,14 @@ async function readFolder(place: Place, stale: () => boolean): Promise<Folder> {
   const ancestors = [root];
   const seen = new Set([id]);
   let item = root;
-  while (!stale() && item.id !== ROOT && item.parentId !== '0' && !seen.has(item.parentId)) {
+  // Bound sequential IPC roundtrips for unusually deep trees. The root and
+  // most recent ancestors remain reachable even when the middle is elided.
+  while (!stale() && item.id !== ROOT && item.parentId !== '0' && !seen.has(item.parentId) && ancestors.length < 32) {
     seen.add(item.parentId);
     item = await api.get(volume, item.parentId);
     ancestors.unshift(item);
   }
+  if (!stale() && ancestors[0].id !== ROOT) ancestors.unshift(await api.get(volume, ROOT));
   const colors = new Map<string, string>();
   const branches = items.filter(child => child.parentId === id).sort((a, b) => b.bytes - a.bytes);
   branches.forEach((child, i) => colors.set(child.id, palette[i % palette.length]));

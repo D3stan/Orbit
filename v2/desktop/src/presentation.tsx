@@ -36,7 +36,7 @@ export function kind(item: Item) {
 
 export function ItemIcon({ item, color, size = 16 }: { item: Item; color?: string; size?: number }) {
   if (item.isDirectory && !item.reparse) {
-    return <Folder size={size} strokeWidth={1.5} color={color ?? palette[0]} fill="currentColor" style={{ color: color ?? palette[0] }} />;
+    return <Folder size={size} strokeWidth={1.5} color={color ?? palette[0]} fill={color ?? palette[0]} />;
   }
   const Icon = item.reparse ? FolderSymlink : /\.(png|jpe?g|webp|heic|gif|svg)$/i.test(item.name) ? FileImage :
     /\.(pdf|txt|docx?|md|rtf)$/i.test(item.name) ? FileText : File;

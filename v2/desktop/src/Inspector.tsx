@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity, ArrowRight, BookmarkCheck, BookmarkPlus, Check, Copy, Folder, FolderOpen, HardDrive,
   LockKeyhole, ShieldCheck, TriangleAlert, Zap,
@@ -40,7 +40,7 @@ export function ScanInfo({ drive, volume }: Pick<ScanOptions, 'drive' | 'volume'
     </section>
     {drive?.ntfs && <section>
       <h3><Activity size={15} />Monitoring</h3>
-      <p>Checks for changes while Orbit is open. Start monitoring separately to keep the scan up to date.</p>
+      <p>Off by default. Checks the change journal every minute until you stop monitoring or close Orbit.</p>
     </section>}
   </div>;
 }
@@ -65,6 +65,7 @@ export function ScanPanel(props: ScanOptions) {
 type Props = {
   item: Item;
   root: Item;
+  items: Item[];
   summary: Summary;
   drive?: Drive;
   saved: boolean;
@@ -73,32 +74,33 @@ type Props = {
   onError: (message: string) => void;
 };
 
-export default function Inspector({ item, root, summary, drive, saved, onSave, onOpen, onError }: Props) {
+export default function Inspector({ item, root, items, summary, drive, saved, onSave, onOpen, onError }: Props) {
   const { volume } = summary;
-  const [children, setChildren] = useState<Item[]>([]);
-  const [parent, setParent] = useState<Item>();
+  const visible = useMemo(() => items.filter(child => child.parentId === item.id)
+    .sort((a, b) => b.bytes - a.bytes).slice(0, 3), [items, item.id]);
+  const [lookup, setLookup] = useState<{ owner: Item; children: Item[] }>();
+  const children = lookup?.owner === item ? lookup.children : visible;
+  const [parent, setParent] = useState<{ owner: Item; folder: Item }>();
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     let stale = false;
-    setChildren([]);
-    setParent(undefined);
     setCopied(false);
     // The map can omit small branches, and whole-index results may be outside
     // the focused folder. Read direct children and the actual parent by ID.
     const timer = window.setTimeout(() => {
-      if (item.isDirectory && !item.reparse) {
+      if (item.isDirectory && !item.reparse && visible.length < 3) {
         api.search(volume, { parent: item.id, limit: 3 }).then(rows => {
-          if (!stale) setChildren(rows.slice(0, 3));
+          if (!stale) setLookup({ owner: item, children: rows.slice(0, 3) });
         }).catch(error => { if (!stale) onError(message(error)); });
       }
       if (item.id !== ROOT && item.parentId !== root.id && item.parentId !== '0') {
         api.get(volume, item.parentId).then(folder => {
-          if (!stale) setParent(folder);
+          if (!stale) setParent({ owner: item, folder });
         }).catch(error => { if (!stale) onError(message(error)); });
       }
     }, 80);
     return () => { stale = true; clearTimeout(timer); };
-  }, [item, root.id, summary, volume, onError]);
+  }, [item, root.id, summary, volume, onError, visible]);
 
   useEffect(() => {
     if (!copied) return;
@@ -106,7 +108,7 @@ export default function Inspector({ item, root, summary, drive, saved, onSave, o
     return () => clearTimeout(timer);
   }, [copied]);
 
-  const container = item.parentId === root.id ? root : parent;
+  const container = item.parentId === root.id ? root : parent?.owner === item ? parent.folder : undefined;
   const label = item.id === ROOT ? title(volume, drive) : item.name;
   return <>
     <div className="inspector-body" key={item.id}>
@@ -114,6 +116,7 @@ export default function Inspector({ item, root, summary, drive, saved, onSave, o
         {item.id === ROOT && drive ? <HardDrive size={21} /> : <ItemIcon item={item} size={21} />}
         <div><h2 className="truncate" title={label}>{label}</h2><p className="truncate" title={item.path}>{item.path}</p></div>
         <button className="icon-button" title={copied ? 'Copied' : 'Copy path'} onClick={() => {
+          if (!navigator.clipboard) { onError('Clipboard access is unavailable. Select the path to copy it manually.'); return; }
           navigator.clipboard.writeText(item.path).then(() => setCopied(true)).catch(error => onError(message(error)));
         }}>{copied ? <Check /> : <Copy />}</button>
       </div>

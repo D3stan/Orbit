@@ -94,6 +94,13 @@ export default function Contents({ summary, parent, colors, selectedId, onSelect
     estimateSize: () => rowHeight, overscan: 8,
   });
   const index = rows.findIndex(row => row.id === selectedId);
+  const applied = useRef<Query>(defaults);
+  useEffect(() => {
+    if (!pending && applied.current !== query) {
+      applied.current = query;
+      if (index < 0 && rows.length) onSelect(rows[0]);
+    }
+  }, [pending, query, index, rows, onSelect]);
   useEffect(() => { scroll.current?.scrollTo(0, 0); }, [query, sort]);
   useEffect(() => {
     if (index >= 0) virtual.scrollToIndex(index, { align: 'auto' });
@@ -128,7 +135,11 @@ export default function Contents({ summary, parent, colors, selectedId, onSelect
         </select>
       </label>
       <input type="search" ref={search} value={text} spellCheck={false} autoComplete="off" aria-label="Search indexed names"
-        placeholder={entire ? 'Search all indexed names' : 'Search this folder'} onChange={e => change({ text: e.target.value })} />
+        placeholder={entire ? 'Search all indexed names' : 'Search this folder'} onChange={e => change({ text: e.target.value })}
+        onKeyDown={e => {
+          if (e.key === 'ArrowDown' && rows.length) { e.preventDefault(); scroll.current?.focus(); onSelect(rows[0]); }
+          if (e.key === 'Enter' && rows.length && !e.nativeEvent.isComposing) onOpen(rows[Math.max(0, index)]);
+        }} />
       {text && <button className="icon-button clear" title="Clear search" onClick={() => { change({ text: '' }); search.current?.focus(); }}><X /></button>}
       <label className={`filters native-select${filter === defaults.filter ? '' : ' applied'}`}>
         <SlidersHorizontal size={13} /><span className="truncate">{filter === defaults.filter ? 'Filters' : filter}</span><ChevronDown size={12} />
