@@ -63,6 +63,7 @@ function Write-McpExample([string] $Path, [string] $AppDirectory) {
             servers = @{
                 orbit = [ordered]@{
                     type = 'local'
+                    protocol = 'legacy'
                     command = @([IO.Path]::Combine($AppDirectory, 'orbit-mcp.exe'))
                 }
             }

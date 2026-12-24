@@ -10,7 +10,6 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     path::Path,
-    process::Command,
     sync::{Arc, Mutex},
 };
 use tauri::Manager;
@@ -150,15 +149,36 @@ async fn reveal(volume: String, id: String) -> Reply<()> {
             Path::new(&absolute).try_exists()?,
             "This item is missing or inaccessible."
         );
-        let explorer = std::env::var_os("WINDIR").context("Missing Windows installation path")?;
-        let mut command = Command::new(Path::new(&explorer).join("explorer.exe"));
-        if item.id != "5" {
-            command.arg("/select,");
-        }
-        command.arg(absolute).spawn()?;
-        Ok(())
+        locations::show_in_explorer(&absolute)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_locations_are_granted() -> Result<()> {
+        let access = Access::default();
+        assert!(access.check("Z:").is_err());
+        access.grant(r"Z:\Photos");
+        access.clone().check(r"Z:\Photos")?;
+        for other in ["Z:", r"Z:\photos", r"Z:\Photos\Other", r"Z:\Photos.old"] {
+            assert!(access.check(other).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn item_ids_are_exact_canonical_strings() {
+        for id in [0, 5, (1_i64 << 62) + 1, i64::MAX] {
+            assert_eq!(parse_id(&id.to_string()).unwrap(), id);
+        }
+        for bad in ["", "-1", "0005", "5.0", "+6", "9223372036854775808"] {
+            assert!(parse_id(bad).is_err());
+        }
+    }
 }
 
 fn main() {
