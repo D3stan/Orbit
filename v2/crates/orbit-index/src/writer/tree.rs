@@ -79,7 +79,9 @@ impl Tree {
 
     // Iterate leaves first, independently of enumeration order and depth. A
     // parent becomes ready once all its affected children have been visited.
-    fn bottom_up(&mut self, cancel: &AtomicBool) -> Result<Vec<i64>> {
+    // Full loads can add totals here. Incremental updates need only the order:
+    // their SQL aggregation includes unchanged children outside this tree.
+    fn bottom_up(&mut self, cancel: &AtomicBool, roll_up: bool) -> Result<Vec<i64>> {
         let mut order = Vec::with_capacity(self.0.len());
         for (&id, folder) in &self.0 {
             check(cancel)?;
@@ -92,13 +94,18 @@ impl Tree {
             check(cancel)?;
             let id = order[next];
             next += 1;
+            let child = &self.0[&id];
             if id != ROOT
-                && let Some(parent) = self.0[&id].parent
+                && let Some(parent) = child.parent
             {
+                let totals = child.totals;
                 let folder = self
                     .0
                     .get_mut(&parent)
                     .context("Missing directory accumulator")?;
+                if roll_up {
+                    folder.totals.add(totals)?;
+                }
                 folder.pending -= 1;
                 if folder.pending == 0 {
                     order.push(parent);
@@ -117,24 +124,8 @@ impl Tree {
             self.0.get(&ROOT).is_some_and(|f| f.parent == Some(0)),
             "Missing root directory"
         );
-        let mut order = self.bottom_up(cancel)?;
+        let mut order = self.bottom_up(cancel, true)?;
         let mut incomplete = Vec::new();
-        for &id in &order {
-            check(cancel)?;
-            let folder = &self.0[&id];
-            let Some(parent) = folder.parent else {
-                incomplete.push(id);
-                continue;
-            };
-            let t = folder.totals;
-            if id != ROOT {
-                self.0
-                    .get_mut(&parent)
-                    .context("Missing directory accumulator")?
-                    .totals
-                    .add(t)?;
-            }
-        }
 
         // Leaf order follows the hash table and scatters writes throughout a
         // large database. Reuse the queue to visit SQLite pages in rowid order.
@@ -144,6 +135,7 @@ impl Tree {
             check(cancel)?;
             let folder = &self.0[&id];
             if folder.parent.is_none() {
+                incomplete.push(id);
                 continue;
             }
             let t = folder.totals;
@@ -279,7 +271,7 @@ fn recalculate(
 
     // Only scan children of dirty directories, using the covering index. Keep
     // the final addition in Rust: SQLite's integer '+' can promote to REAL.
-    let order = tree.bottom_up(cancel)?;
+    let order = tree.bottom_up(cancel, false)?;
     let mut aggregate = db.prepare(
         "SELECT coalesce(sum(bytes),0),coalesce(sum(disk),0),max(latest),coalesce(sum(files),0)
          FROM nodes INDEXED BY nodes_parent WHERE parent=?1",
