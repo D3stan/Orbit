@@ -1,0 +1,102 @@
+.orbit-diskmap {
+  position: absolute;
+  inset: 0;
+  isolation: isolate;
+  container-type: size;
+  overflow: hidden;
+  outline: none;
+  background: #191a1e;
+  cursor: default;
+  user-select: none;
+  touch-action: manipulation;
+  -webkit-app-region: no-drag;
+}
+
+.orbit-diskmap[data-clickable="true"] { cursor: pointer; }
+
+.orbit-diskmap:focus-visible {
+  outline: 2px solid #77afff;
+  outline-offset: -2px;
+}
+
+.orbit-diskmap > canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.orbit-diskmap .orbit-diskmap-card {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  box-sizing: border-box;
+  width: clamp(180px, 26%, 236px);
+  max-width: calc(100% - 24px);
+  padding: 10px 12px;
+  border: 1px solid #ffffff18;
+  border-radius: 10px;
+  background: #27282df7;
+  box-shadow: 0 4px 14px #05060724;
+  color: #b6bbc7;
+  font: 400 11px/16px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  pointer-events: none;
+}
+
+.orbit-diskmap .orbit-diskmap-card[data-position="right"] { left: auto; right: 12px; }
+.orbit-diskmap .orbit-diskmap-card[data-position="bottom"] { top: auto; bottom: 12px; }
+
+.orbit-diskmap .orbit-diskmap-kind { display: flex; align-items: center; gap: 6px; }
+.orbit-diskmap .orbit-diskmap-kind i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.orbit-diskmap .orbit-diskmap-kind span,
+.orbit-diskmap .orbit-diskmap-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.orbit-diskmap .orbit-diskmap-name {
+  margin-top: 3px;
+  color: #f7f8fa;
+  font: 600 13px/18px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+
+.orbit-diskmap .orbit-diskmap-size {
+  margin: 4px 0 2px;
+  color: #e6e8ef;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.orbit-diskmap .orbit-diskmap-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+@container (max-height: 150px) or (max-width: 205px) {
+  .orbit-diskmap .orbit-diskmap-card { display: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .orbit-diskmap .orbit-diskmap-base { animation: orbit-diskmap-enter 165ms ease-out; }
+  .orbit-diskmap .orbit-diskmap-card { animation: orbit-diskmap-readout 100ms ease-out; }
+}
+
+@keyframes orbit-diskmap-enter { from { opacity: 0.35; } to { opacity: 1; } }
+@keyframes orbit-diskmap-readout { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
