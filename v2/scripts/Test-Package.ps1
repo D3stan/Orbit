@@ -70,6 +70,24 @@ $sandbox = Join-Path ([IO.Path]::GetTempPath()) "opencode\orbit-v2-package-$([gu
 $volume = Join-Path $sandbox 'Test files'
 $index = Join-Path $sandbox 'index'
 
+function Test-ReaderPair([string]$Directory, [int]$Expected) {
+    # This mode exits before Tauri starts. Never request elevation or launch a webview.
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory 'orbit-desktop.exe'), '--verify-reader')
+    $start.WorkingDirectory = $Directory
+    $start.UseShellExecute = $false
+    $start.EnvironmentVariables['ORBIT_V2_INDEX_DIR'] = $index
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        Assert-True ($process.WaitForExit(10000)) 'Desktop pairing check timed out.'
+        Assert-True ($process.ExitCode -eq $Expected) "Unexpected pairing result in $Directory (exit $($process.ExitCode))."
+        Assert-True (-not [IO.Directory]::Exists($index)) 'Pairing created an index directory.'
+    }
+    finally {
+        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
+
 function Invoke-Cli([string]$Command, [string]$Options) {
     $start = [Diagnostics.ProcessStartInfo]::new($cli, $Command)
     if ($Command -ne 'volumes') { $start.Arguments += " `"$volume`" $Options" }
@@ -139,6 +157,12 @@ function Test-Scan {
 
 New-Item -ItemType Directory -Path $sandbox | Out-Null
 try {
+    Test-ReaderPair $BinDir 0
+    [IO.File]::Copy((Join-Path $BinDir 'orbit-desktop.exe'), (Join-Path $sandbox 'orbit-desktop.exe'))
+    Test-ReaderPair $sandbox 1
+    [IO.File]::WriteAllText((Join-Path $sandbox 'orbit-reader.exe'), 'Wrong reader')
+    Test-ReaderPair $sandbox 1
+    Write-Host 'PASS Desktop verified the packaged reader and rejected missing and mismatched helpers.'
     [void][IO.Directory]::CreateDirectory((Join-Path $volume 'Reports'))
     $reportPath = Join-Path $volume 'Reports\Report one.bin'
     $old = Join-Path $volume 'old.bin'

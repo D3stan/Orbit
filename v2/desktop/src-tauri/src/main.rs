@@ -220,6 +220,14 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
 }
 
 fn main() {
+    // Package diagnostics must not start WebView2, open an index or invoke UAC.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--verify-reader")
+    {
+        let result = orbit_reader::require_unprivileged().and_then(|_| pairing::verify_reader());
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     if let Err(error) = orbit_reader::require_unprivileged() {
         rfd::MessageDialog::new()
             .set_title("Orbit v2")
