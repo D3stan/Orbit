@@ -166,6 +166,82 @@ fn exact_shares_hide_other_roots_and_denials_match_missing_indexes() {
 }
 
 #[test]
+fn journal_indexes_require_both_grants_for_every_tool() {
+    let dir = sandbox();
+    fixture(dir.path(), PUBLIC);
+    let elevated = fixture(dir.path(), "Z:");
+    // Even an empty, non-NULL journal value marks an elevated index.
+    Connection::open(&elevated)
+        .unwrap()
+        .execute("UPDATE meta SET journal=''", [])
+        .unwrap();
+    let before = fs::read(&elevated).unwrap();
+    let calls = [
+        ("orbit_volumes", json!({})),
+        ("orbit_browse", json!({"volume":"Z:"})),
+        ("orbit_find", json!({"volume":"Z:","query":"Archive"})),
+        ("orbit_largest", json!({"volume":"Z:", "foldersOnly":true})),
+        ("orbit_stale_folders", json!({"volume":"Z:"})),
+        ("orbit_growth", json!({"volume":"Z:"})),
+        ("orbit_browse", json!({"volume":"D:"})),
+    ];
+    for flags in [
+        &["--share-all"][..],
+        &["--share", PUBLIC, "--share", "Z:"],
+        &["--include-elevated", "--share", PUBLIC],
+    ] {
+        let results = run(dir.path(), flags, &calls);
+        let volumes = data(&results[0]);
+        assert_eq!(volumes.as_array().unwrap().len(), 1);
+        assert_eq!(volumes[0]["volume"], PUBLIC);
+        let missing = results.last().unwrap();
+        assert_eq!(missing["isError"], true);
+        assert!(results[1..].iter().all(|r| r == missing));
+    }
+    for flags in [
+        &["--share-all", "--include-elevated"][..],
+        &["--include-elevated", "--share", "Z:"],
+    ] {
+        let results = run(dir.path(), flags, &calls);
+        let volumes = data(&results[0]);
+        let volumes = volumes.as_array().unwrap();
+        assert_eq!(
+            volumes.len(),
+            if flags.contains(&"--share-all") { 2 } else { 1 }
+        );
+        let z = volumes.last().unwrap();
+        assert_eq!(z["volume"], "Z:");
+        assert_eq!(z["journal"], true);
+        for result in &results[1..5] {
+            assert_eq!(data(result)[0]["name"], "Archive");
+        }
+        assert_eq!(data(&results[5])["changes"][0]["delta"], 103);
+    }
+    assert_eq!(fs::read(elevated).unwrap(), before);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn ambiguous_or_mismatched_metadata_cannot_authorize_history() {
+    let dir = sandbox();
+    let db = Connection::open(fixture(dir.path(), PUBLIC)).unwrap();
+    let calls = [
+        ("orbit_volumes", json!({})),
+        ("orbit_growth", json!({"volume":PUBLIC})),
+    ];
+    for sql in [
+        "INSERT INTO meta SELECT root,scanned,skipped,'123',0,'456' FROM meta",
+        "DELETE FROM meta WHERE journal IS NOT NULL; UPDATE meta SET root='D:'",
+        "DELETE FROM meta",
+    ] {
+        db.execute_batch(sql).unwrap();
+        let results = run(dir.path(), &["--share", PUBLIC], &calls);
+        assert_eq!(data(&results[0]), json!([]));
+        assert_eq!(results[1]["isError"], true);
+    }
+}
+
+#[test]
 fn discard_mismatched_paths_and_oversized_output_without_losing_sync() {
     let dir = sandbox();
     let db = Connection::open(fixture(dir.path(), PUBLIC)).unwrap();

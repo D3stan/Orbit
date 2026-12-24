@@ -1,14 +1,20 @@
 use anyhow::{Result, bail, ensure};
-use orbit_index::storage;
-use std::{collections::HashSet, ffi::OsString};
+use orbit_core::Summary;
+use orbit_index::{catalog, storage};
+use rusqlite::Connection;
+use std::{collections::BTreeSet, ffi::OsString};
 
-pub const USAGE: &str = r"Usage: orbit-mcp [--share <drive-or-absolute-folder>]... | --share-all
+pub const USAGE: &str = r"Usage: orbit-mcp [--share <drive-or-absolute-folder> ... | --share-all] [--include-elevated]
 No indexes are shared by default. Repeat --share for exact indexed roots (e.g. C: or C:\Work).
-Use --share-all only with trusted clients: it exposes metadata from all current and future indexes.";
+Use --share-all only with trusted clients: it covers all current and future roots.
+Journal-backed indexes require --include-elevated in addition to --share or --share-all.
+They can reveal metadata outside your usual access rights.";
 
-pub enum Shares {
-    Selected(HashSet<String>),
-    All,
+#[derive(Default)]
+pub struct Shares {
+    roots: BTreeSet<String>,
+    all: bool,
+    include_elevated: bool,
 }
 
 /// Normalize only local index identifiers, without resolving paths on the live filesystem.
@@ -26,35 +32,76 @@ pub fn root(value: &str) -> Option<String> {
 
 impl Shares {
     pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Self>> {
-        let mut roots = HashSet::new();
+        let mut shares = Self::default();
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => return Ok(None),
-                Some("--share-all") => {
-                    ensure!(roots.is_empty() && args.next().is_none(), USAGE);
-                    return Ok(Some(Self::All));
+                Some("--include-elevated") if !shares.include_elevated => {
+                    shares.include_elevated = true;
                 }
-                Some("--share") => {
+                Some("--share-all") if !shares.all && shares.roots.is_empty() => shares.all = true,
+                Some("--share") if !shares.all => {
                     let Some(volume) = args.next().and_then(|v| root(v.to_str()?)) else {
                         bail!(USAGE);
                     };
-                    roots.insert(volume);
+                    shares.roots.insert(volume);
                 }
                 _ => bail!(USAGE),
             }
         }
-        Ok(Some(Self::Selected(roots)))
+        ensure!(
+            !shares.include_elevated || shares.all || !shares.roots.is_empty(),
+            USAGE
+        );
+        Ok(Some(shares))
     }
 
-    pub fn empty(&self) -> bool {
-        matches!(self, Self::Selected(roots) if roots.is_empty())
-    }
-
-    pub fn allows(&self, normalized: &str) -> bool {
-        match self {
-            Self::Selected(roots) => roots.contains(normalized),
-            Self::All => true,
+    fn allows(&self, volume: &str) -> bool {
+        if self.all {
+            root(volume).as_deref() == Some(volume)
+        } else {
+            self.roots.contains(volume)
         }
+    }
+
+    pub fn volumes(&self) -> Result<Vec<Summary>> {
+        let roots = if self.all {
+            storage::roots()?
+        } else {
+            self.roots.iter().cloned().collect()
+        };
+        let mut volumes: Vec<_> = roots
+            .iter()
+            .filter_map(|v| self.read(v, catalog::summary).ok())
+            .collect();
+        volumes.sort_by_cached_key(|s| s.volume.to_uppercase());
+        Ok(volumes)
+    }
+
+    pub fn read<T>(&self, volume: &str, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        ensure!(self.allows(volume), "Root not shared");
+        let db = storage::open(volume, false)?;
+        self.read_snapshot(&db, volume, query)
+    }
+
+    fn read_snapshot<T>(
+        &self,
+        db: &Connection,
+        volume: &str,
+        query: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        // Each catalog function issues its own BEGIN. Keep this SELECT positioned
+        // on its first row so SQLite holds the same read snapshot across that BEGIN,
+        // even if a writer replaces the standard index with an elevated one.
+        let mut check = db.prepare(
+            "SELECT 1 FROM meta WHERE root COLLATE BINARY = ?1 AND (journal IS NULL OR ?2)
+             AND (SELECT count(*) FROM meta) = 1",
+        )?;
+        let mut rows = check.query((volume, self.include_elevated))?;
+        ensure!(rows.next()?.is_some(), "Index not shared");
+        let result = query(db);
+        drop(rows);
+        result
     }
 }
 
@@ -70,6 +117,47 @@ pub fn within(volume: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_between_authorization_and_query_is_visible_only_on_the_next_read() -> Result<()>
+    {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = dir.path().join("index.sqlite");
+        let writer = Connection::open(&path)?;
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE meta(root TEXT, scanned INTEGER, skipped INTEGER, journal TEXT);
+             INSERT INTO meta VALUES('Z:',1,0,NULL);
+             CREATE TABLE nodes(id INTEGER PRIMARY KEY, bytes INTEGER, disk INTEGER, files INTEGER);
+             INSERT INTO nodes VALUES(5,100,4096,1);",
+        )?;
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let shares = Shares::parse(["--share", "Z:"].into_iter().map(Into::into))?.unwrap();
+        let summary = shares.read_snapshot(&reader, "Z:", |db| {
+            // Commit on another connection after the grant check, before catalog's BEGIN.
+            writer.execute_batch(
+                "BEGIN;
+                 UPDATE meta SET journal='123';
+                 UPDATE nodes SET bytes=999;
+                 COMMIT;",
+            )?;
+            catalog::summary(db)
+        })?;
+        assert_eq!(summary.bytes, 100);
+        assert!(!summary.journal);
+        assert!(
+            shares
+                .read_snapshot(&reader, "Z:", |_| -> Result<()> {
+                    panic!("elevated index should be rejected before running the query")
+                })
+                .is_err()
+        );
+        let current = catalog::summary(&reader)?;
+        assert!(current.journal);
+        assert_eq!(current.bytes, 999);
+        Ok(())
+    }
 
     #[test]
     fn exact_roots_only() {
@@ -96,6 +184,21 @@ mod tests {
     }
 
     #[test]
+    fn elevated_opt_in_keeps_the_root_scope_in_either_order() {
+        for args in [
+            vec!["--include-elevated", "--share", "C:"],
+            vec!["--share", "C:", "--include-elevated"],
+            vec!["--include-elevated", "--share-all"],
+            vec!["--share-all", "--include-elevated"],
+        ] {
+            let shares = Shares::parse(args.iter().map(Into::into)).unwrap().unwrap();
+            assert!(shares.include_elevated);
+            assert!(shares.allows("C:"));
+            assert_eq!(shares.allows("D:"), args.contains(&"--share-all"));
+        }
+    }
+
+    #[test]
     fn malformed_or_ambiguous_flags_fail_closed() {
         for args in [
             vec!["--share"],
@@ -105,6 +208,9 @@ mod tests {
             vec!["--share", r"C:\Folder\.."],
             vec!["--share", "C:", "--share-all"],
             vec!["--share-all", "--share", "C:"],
+            vec!["--share-all", "--share-all"],
+            vec!["--include-elevated"],
+            vec!["--share-all", "--include-elevated", "--include-elevated"],
             vec!["--all"],
         ] {
             assert!(Shares::parse(args.into_iter().map(Into::into)).is_err());

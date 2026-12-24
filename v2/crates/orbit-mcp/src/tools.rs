@@ -3,7 +3,7 @@ use crate::{
     protocol::encode,
 };
 use orbit_core::Search;
-use orbit_index::{catalog, storage};
+use orbit_index::catalog;
 use serde_json::{Map, Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -229,12 +229,7 @@ impl Tool {
     pub fn call(&self, shares: &Shares, args: &mut Args) -> Result<String, Failure> {
         self.validate(args)?;
         if self.name == "orbit_volumes" {
-            if shares.empty() {
-                return Ok("[]".into());
-            }
-            let mut volumes = catalog::volumes().map_err(|_| Unavailable)?;
-            volumes.retain(|v| shares.allows(&v.volume));
-            return encode(&volumes);
+            return encode(&shares.volumes().map_err(|_| Unavailable)?);
         }
 
         let volume = args
@@ -246,16 +241,14 @@ impl Tool {
                         .into(),
                 )
             })?;
-        if !shares.allows(&volume) {
-            return Err(Unavailable);
-        }
-        let db = storage::open(&volume, false).map_err(|_| Unavailable)?;
         let days = args.remove("days").and_then(|v| v.as_i64());
         let mut search: Search =
             serde_json::from_value(Value::Object(std::mem::take(args))).map_err(|_| Unavailable)?;
         if let Some(days) = days {
             if self.name == "orbit_growth" {
-                let history = catalog::growth(&db, days, search.limit).map_err(|_| Unavailable)?;
+                let history = shares
+                    .read(&volume, |db| catalog::growth(db, days, search.limit))
+                    .map_err(|_| Unavailable)?;
                 if !history
                     .changes
                     .iter()
@@ -271,7 +264,9 @@ impl Tool {
             search.before_utc = now.as_secs() as i64 - days * 86400;
             search.folders_only = true;
         }
-        let items = catalog::search(&db, &search).map_err(|_| Unavailable)?;
+        let items = shares
+            .read(&volume, |db| catalog::search(db, &search))
+            .map_err(|_| Unavailable)?;
         if !items.iter().all(|i| access::within(&volume, &i.path)) {
             return Err(Unavailable);
         }

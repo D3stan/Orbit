@@ -3,7 +3,7 @@ use std::io::BufReader;
 
 fn replies(bytes: &[u8]) -> Vec<Value> {
     let mut out = Vec::new();
-    let shares = Shares::Selected(Default::default());
+    let shares = Shares::default();
     serve(BufReader::with_capacity(37, bytes), &mut out, &shares).unwrap();
     String::from_utf8(out)
         .unwrap()
