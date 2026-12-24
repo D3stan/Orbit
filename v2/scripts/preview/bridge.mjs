@@ -1,5 +1,5 @@
 // Playwright serializes this function into the page. Keep all fixtures inside it.
-export function installBridge({ indexed, now, readerError = null }) {
+export function installBridge({ indexed, now, readerError = null, journal = true, mcpAvailable = true, indexDir = null, scanError = null }) {
   const volume = 'O:';
   const scanned = now / 1000 - 3600;
   const GiB = 1024 ** 3;
@@ -52,7 +52,7 @@ export function installBridge({ indexed, now, readerError = null }) {
     Templates: { 'Slides.pptx': 95, 'Layout.psd': 470 },
     'Inventory.csv': 2.25,
   });
-  const summary = { volume, scanned, skipped: 0, journal: true,
+  const summary = { volume, scanned, skipped: 0, journal,
     bytes: root.bytes, allocated: root.allocated, files: root.files };
   const locations = {
     readerError,
@@ -100,6 +100,7 @@ export function installBridge({ indexed, now, readerError = null }) {
         return args.handler;
       case 'plugin:event|unlisten': return unregisterListener(args.event, args.eventId);
       case 'locations': return locations;
+      case 'mcp_setup': return { executable: 'C:\\Orbit v2\\orbit-mcp.exe', available: mcpAvailable, indexDir };
       case 'pick_folder': return null;
       case 'stop': case 'reveal': return;
     }
@@ -146,6 +147,7 @@ export function installBridge({ indexed, now, readerError = null }) {
       return id;
     },
     async invoke(cmd, args = {}) {
+      if (cmd === 'scan' && args.fast && scanError) throw new Error(scanError);
       try {
         return structuredClone(command(cmd, args));
       } catch (error) {

@@ -21,6 +21,25 @@ fn only_explicit_locations_are_granted() -> Result<()> {
 }
 
 #[test]
+fn mcp_setup_only_reports_a_regular_sibling_without_launching_it() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("Orbit example 風");
+    fs::create_dir(&path)?;
+    let host = path.join("orbit-desktop.exe");
+    let server = path.join("orbit-mcp.exe");
+    assert!(!describe_mcp(&host, None)?.available);
+    fs::create_dir(&server)?;
+    assert!(!describe_mcp(&host, None)?.available);
+    fs::remove_dir(&server)?;
+    fs::write(&server, b"a fixture, never executed")?;
+    assert_eq!(
+        serde_json::to_value(describe_mcp(&host, None)?)?,
+        json!({"executable":server,"available":true,"indexDir":null})
+    );
+    Ok(())
+}
+
+#[test]
 fn item_ids_are_exact_canonical_strings() {
     for id in [0, 5, (1_i64 << 62) + 1, i64::MAX] {
         assert_eq!(parse_id(&id.to_string()).unwrap(), id);
@@ -72,6 +91,14 @@ fn desktop_commands_on_private_fixture() -> Result<()> {
         )
         .map(|body| body.deserialize::<Value>().unwrap())
     };
+    let setup = invoke("mcp_setup", json!({})).unwrap();
+    assert_eq!(
+        setup["executable"],
+        json!(env::current_exe()?.with_file_name("orbit-mcp.exe"))
+    );
+    assert_eq!(setup["indexDir"], json!(sandbox.join("index")));
+    assert!(setup["available"].is_boolean());
+    assert!(!storage::location()?.exists());
     let args = json!({"volume":volume,"fast":false,"force":false,"watch":false});
     assert!(invoke("scan", args.clone()).is_err());
     assert_eq!(

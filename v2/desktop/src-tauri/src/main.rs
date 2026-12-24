@@ -46,6 +46,46 @@ struct Locations {
     reader_error: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpSetup {
+    executable: std::path::PathBuf,
+    available: bool,
+    index_dir: Option<std::path::PathBuf>,
+}
+
+// Only describe this package. The webview cannot choose a program to look up,
+// run a command, change a client configuration or grant access to an index.
+fn describe_mcp(host: &Path, index_dir: Option<std::path::PathBuf>) -> Result<McpSetup> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let executable = host.with_file_name("orbit-mcp.exe");
+    ensure!(
+        executable.is_absolute() && executable.to_str().is_some(),
+        "Orbit needs an absolute Unicode installation path for MCP setup."
+    );
+    let available = executable.symlink_metadata().is_ok_and(|file| {
+        file.is_file() && file.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    });
+    Ok(McpSetup {
+        executable,
+        available,
+        index_dir,
+    })
+}
+
+#[tauri::command]
+async fn mcp_setup() -> Reply<McpSetup> {
+    blocking(|| {
+        let index_dir = std::env::var_os("ORBIT_V2_INDEX_DIR")
+            .map(|_| storage::location())
+            .transpose()?;
+        describe_mcp(&std::env::current_exe()?, index_dir)
+    })
+    .await
+}
+
 type Reply<T> = std::result::Result<T, String>;
 
 async fn blocking<T: Send + 'static>(job: impl FnOnce() -> Result<T> + Send + 'static) -> Reply<T> {
@@ -208,6 +248,7 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
         .invoke_handler(tauri::generate_handler![
             locations::pick_folder,
             locations,
+            mcp_setup,
             get,
             folder_view,
             tree,
