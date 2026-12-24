@@ -16,6 +16,20 @@ use orbit_core::Entry;
 
 use volume::{Device, Volume};
 
+/// A referenced parent or extension slot was missing or no longer matched.
+/// Live NTFS changes can cause this even when individual records are valid.
+/// Discard the entire scan before retrying. I/O and format errors are distinct.
+#[derive(Debug)]
+pub struct TreeChanged(String);
+
+impl std::fmt::Display for TreeChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TreeChanged {}
+
 #[cfg(windows)]
 impl crate::Session {
     pub fn read(

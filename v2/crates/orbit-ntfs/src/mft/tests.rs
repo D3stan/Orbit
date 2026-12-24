@@ -453,6 +453,7 @@ fn full_scan_checks_reused_directories_in_either_order() -> Result<()> {
         assert_eq!(scan(SEQUENCE)?.len(), 4);
         assert_eq!(scan(0)?.len(), 4); // Unknown directory sequence.
         let err = scan(SEQUENCE + 1).unwrap_err();
+        assert!(err.is::<TreeChanged>());
         assert!(err.to_string().contains("sequences for directory 18"));
     }
     Ok(())
@@ -490,6 +491,7 @@ fn full_scan_requires_named_directories_even_for_unknown_sequences() {
             disk.set(21, 1, [link_with_sequence("child", 1, parent, 0)]);
         })
         .unwrap_err();
+        assert!(err.is::<TreeChanged>());
         assert!(
             err.to_string()
                 .contains(&format!("NTFS parent directory {parent}"))
@@ -500,8 +502,10 @@ fn full_scan_requires_named_directories_even_for_unknown_sequences() {
 #[test]
 fn full_scan_requires_root_and_checks_its_children() -> Result<()> {
     let err = simple_scan(|disk| disk.set(5, 0, [])).unwrap_err();
+    assert!(!err.is::<TreeChanged>());
     assert!(err.to_string().contains("Missing NTFS root"));
     let err = simple_scan(|disk| disk.set(5, 3, [link(".", 1, 17)])).unwrap_err();
+    assert!(!err.is::<TreeChanged>());
     assert!(err.to_string().contains("Invalid NTFS root parent"));
     let entries = simple_scan(|disk| disk.set(5, 3, [link(".", 1, 0)]))?;
     assert_eq!(entries[1].parent_id, 0);
@@ -561,16 +565,22 @@ fn stale_extensions_and_missing_listed_data_fail() {
     let mut disk = fragmented(512, 1024, 512);
     disk.edit(15)[16] ^= 1;
     disk.use_record_sequence = true;
-    assert!(disk.read().is_err()); // FSCTL and record agree, list is stale.
+    // FSCTL and record agree, but the reference in the list is stale.
+    assert!(disk.read().unwrap_err().is::<TreeChanged>());
     disk.edit(21)[38] ^= 1;
-    assert!(disk.many(&[20]).is_err()); // Extension points back to a reused base.
+    let err = disk.many(&[20]).unwrap_err();
+    assert!(err.is::<TreeChanged>());
+    assert!(format!("{err:#}").contains("Stale NTFS extension 21 for record 20"));
+    disk.records.remove(&21);
+    assert!(disk.many(&[20]).unwrap_err().is::<TreeChanged>());
     disk.set(21, 1, [name("external")]);
     put(disk.edit(21), 32, reference(20));
-    assert!(disk.many(&[20]).is_err());
+    // An intact reference but missing data is a format error, not slot reuse.
+    assert!(!disk.many(&[20]).unwrap_err().is::<TreeChanged>());
     let mut stale = list_item(DATA, 20, 0);
     stale[22] ^= 1;
     disk.set(20, 1, [name("base"), resident(ATTRIBUTE_LIST, &stale)]);
-    assert!(disk.many(&[20]).is_err());
+    assert!(disk.many(&[20]).unwrap_err().is::<TreeChanged>());
 }
 
 #[test]
@@ -659,6 +669,7 @@ fn bulk_checks_directory_sequences_in_either_order_and_outside_batch() -> Result
         }
         put(disk.edit(18), 16, (SEQUENCE + 1).to_le_bytes());
         let err = disk.many(ids).unwrap_err();
+        assert!(err.is::<TreeChanged>());
         assert!(err.to_string().contains("sequences for directory 18"));
     }
     Ok(())
@@ -714,6 +725,7 @@ fn bulk_rejects_missing_and_non_directory_parents_without_rereading_requests() {
         for ids in [&[21][..], &[21, parent], &[parent, 21]] {
             disk.requests.clear();
             let err = disk.many(ids).unwrap_err();
+            assert!(err.is::<TreeChanged>());
             assert!(
                 err.to_string()
                     .contains(&format!("NTFS parent directory {parent}"))
@@ -756,7 +768,8 @@ fn bulk_preserves_48_bit_ids_and_accepts_restored_trailers() -> Result<()> {
     );
     assert_eq!(disk.requests, [16, 17, id, parent]);
     disk.edit(id)[16] ^= 1;
-    assert!(disk.many(&[id]).is_err());
+    // A self-contradictory FSCTL reply is not a race between separate reads.
+    assert!(!disk.many(&[id]).unwrap_err().is::<TreeChanged>());
     assert!(disk.many(&[-1]).is_err());
     Ok(())
 }
@@ -780,7 +793,10 @@ fn invalid_mapping_pairs_and_incomplete_reads_fail() {
     for pairs in cases {
         disk.set(0, 1, [extent(DATA, 25600, 25600, 0, 49, pairs)]);
         disk.requests.clear();
-        assert!(disk.read().is_err(), "pairs {pairs:?}");
+        assert!(
+            !disk.read().unwrap_err().is::<TreeChanged>(),
+            "pairs {pairs:?}"
+        );
         assert_eq!(
             disk.requests,
             [0],
@@ -789,7 +805,7 @@ fn invalid_mapping_pairs_and_incomplete_reads_fail() {
     }
     disk.set(0, 1, [extent(DATA, 25600, 25600, 0, 49, &[0x11, 50, 40])]);
     disk.short_read = true;
-    assert!(disk.read().is_err());
+    assert!(!disk.read().unwrap_err().is::<TreeChanged>());
 }
 
 #[test]
@@ -813,7 +829,7 @@ fn validates_attribute_bounds_and_limits_metadata_reads() {
         resident(STANDARD_INFO, &[0; 35]),
     ] {
         disk.set(17, 1, [name("base"), attr]);
-        assert!(disk.many(&[17]).is_err());
+        assert!(!disk.many(&[17]).unwrap_err().is::<TreeChanged>());
     }
 }
 

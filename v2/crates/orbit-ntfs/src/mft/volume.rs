@@ -7,7 +7,7 @@ use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NT
 
 use super::record::{Extensions, Fields, FileRef, ParsedEntry, Record, Value};
 use super::runs::{Run, Runs};
-use super::{ATTRIBUTE_LIST, Geometry, ID_MASK, check_cancel, i64_at, u32_at};
+use super::{ATTRIBUTE_LIST, Geometry, ID_MASK, TreeChanged, check_cancel, i64_at, u32_at};
 
 const BLOCK_SIZE: usize = 4 * 1024 * 1024;
 const MAX_LIST_SIZE: i64 = 64 * 1024 * 1024;
@@ -42,8 +42,10 @@ impl Directories {
         if sequence != 0 {
             ensure!(
                 dir.sequence == 0 || dir.sequence == sequence,
-                "Conflicting NTFS sequences for directory {id}: {} and {sequence}. Retry the scan.",
-                dir.sequence
+                TreeChanged(format!(
+                    "Conflicting NTFS sequences for directory {id}: {} and {sequence}. Retry the scan.",
+                    dir.sequence
+                ))
             );
             dir.sequence = sequence;
         }
@@ -69,7 +71,9 @@ impl Directories {
             let parent = parsed.parent.id();
             ensure!(
                 parent < record_count,
-                "NTFS parent directory {parent} is outside the MFT. Retry the scan."
+                TreeChanged(format!(
+                    "NTFS parent directory {parent} is outside the MFT. Retry the scan."
+                ))
             );
             self.observe(parsed.parent)?;
         }
@@ -81,11 +85,14 @@ impl Directories {
     }
 
     fn require_if_referenced(&self, id: i64) -> Result<()> {
-        ensure!(
-            !self.missing(id),
-            "Missing NTFS parent directory {id}. Retry the scan."
-        );
+        ensure!(!self.missing(id), Self::missing_parent(id));
         Ok(())
+    }
+
+    fn missing_parent(id: i64) -> TreeChanged {
+        TreeChanged(format!(
+            "Missing NTFS parent directory {id}. Retry the scan."
+        ))
     }
 
     fn finish(self, cancel: &AtomicBool) -> Result<()> {
@@ -96,10 +103,7 @@ impl Directories {
         );
         for (id, dir) in self.0 {
             check_cancel(cancel)?;
-            ensure!(
-                dir.present,
-                "Missing NTFS parent directory {id}. Retry the scan."
-            );
+            ensure!(dir.present, Self::missing_parent(id));
         }
         Ok(())
     }
@@ -309,12 +313,12 @@ impl<'a> Volume<'a> {
                 let part = self
                     .get_record(reference.id(), &mut scratch)?
                     .filter(|r| r.reference == reference && r.base == Some(base.reference))
-                    .with_context(|| {
-                        format!(
+                    .ok_or_else(|| {
+                        TreeChanged(format!(
                             "Stale NTFS extension {} for record {}",
                             reference.id(),
                             base.reference.id()
-                        )
+                        ))
                     })?;
                 visit(&part)?;
             }

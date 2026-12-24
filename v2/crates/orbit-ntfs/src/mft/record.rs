@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use orbit_core::{Entry, ROOT};
 
 use super::{
-    ATTRIBUTE_LIST, DATA, FILE_NAME, Geometry, ID_MASK, REPARSE_POINT, STANDARD_INFO, check_cancel,
-    i64_at, u16_at, u32_at,
+    ATTRIBUTE_LIST, DATA, FILE_NAME, Geometry, ID_MASK, REPARSE_POINT, STANDARD_INFO, TreeChanged,
+    check_cancel, i64_at, u16_at, u32_at,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -404,7 +404,7 @@ impl Extensions {
             if needed && part != base {
                 ensure!(
                     part.id() != base.id(),
-                    "Stale NTFS base reference in attribute list"
+                    TreeChanged("Stale NTFS base reference in attribute list".into())
                 );
                 if self.seen.insert(part) {
                     self.parts.push(part);
