@@ -1,15 +1,17 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Builds portable Orbit v2 for Windows x64 in dist\Orbit-v2.
+Builds portable Orbit for Windows x64 in dist\Orbit.
 .DESCRIPTION
 Requires Node.js with npm, rustup with the x64 MSVC toolchain, and the
 Visual Studio C++ build tools. The desktop uses the installed WebView2 Runtime.
+Only an empty folder or a complete Orbit package can be reused. Move other
+outputs aside first or publish side by side with -PackageName Orbit-test.
 .PARAMETER SkipFrontendInstall
-Reuse the dependencies already installed in v2\desktop. Still rebuilds the UI.
+Reuse the dependencies already installed in desktop. Still rebuilds the UI.
 .PARAMETER Zip
-Also write dist\Orbit-v2.zip. Adjust the sample MCP command if extracting
-somewhere other than C:\Orbit-v2.
+Also write dist\Orbit.zip. Adjust the sample MCP command if extracting
+somewhere other than C:\Orbit.
 .PARAMETER PackageName
 Use a side-by-side folder and ZIP in dist when an older build is open.
 #>
@@ -17,20 +19,68 @@ Use a side-by-side folder and ZIP in dist when an older build is open.
 param(
     [switch] $SkipFrontendInstall,
     [switch] $Zip,
-    [ValidatePattern('^Orbit-v2(?:-[a-zA-Z0-9_-]+)?$')] [string] $PackageName = 'Orbit-v2'
+    [ValidatePattern('^Orbit(?:-[a-zA-Z0-9_-]+)?\z')] [string] $PackageName = 'Orbit'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) {
-    throw 'Orbit v2 publishing requires 64-bit Windows.'
+    throw 'Orbit publishing requires 64-bit Windows.'
 }
 
-$v2 = Split-Path -Parent $PSScriptRoot
-$desktop = Join-Path $v2 'desktop'
-$release = Join-Path $v2 'target\release'
-$output = Join-Path (Split-Path -Parent $v2) "dist\$PackageName"
+$root = Split-Path -Parent $PSScriptRoot
+$desktop = Join-Path $root 'desktop'
+$release = Join-Path $root 'target\release'
+$dist = Join-Path $root 'dist'
+$output = Join-Path $dist $PackageName
+$executables = 'orbit-desktop.exe', 'orbit-reader.exe', 'orbit-cli.exe', 'orbit-mcp.exe'
+$packageFiles = $executables + @('README.md', 'opencode.mcp.example.json')
+
+function Assert-PackageFiles([string] $Path, [string[]] $Names) {
+    # Require the full set, including each name exactly once in a ZIP.
+    if ($Names.Count -ne $packageFiles.Count -or (Compare-Object $packageFiles $Names -CaseSensitive)) {
+        throw "Unrecognized files in $Path. Move it aside or use -PackageName Orbit-test."
+    }
+}
+
+function Assert-WritableFile($File) {
+    if ($File.PSIsContainer -or ($File.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $File.LinkType -or $File.IsReadOnly) {
+        throw "Expected a regular writable package file: $($File.FullName)"
+    }
+}
+
+function Assert-PublishDestination {
+    # An older distribution used these same paths. Check both before writing either.
+    foreach ($path in $dist, $output) {
+        if (Test-Path -LiteralPath $path) {
+            $item = Get-Item -LiteralPath $path -Force
+            if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a regular directory: $path"
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $output) {
+        $files = @(Get-ChildItem -LiteralPath $output -Force)
+        if ($files.Count) {
+            Assert-PackageFiles $output $files.Name
+            foreach ($file in $files) { Assert-WritableFile $file }
+        }
+    }
+    if ($Zip -and (Test-Path -LiteralPath "$output.zip")) {
+        $file = Get-Item -LiteralPath "$output.zip" -Force
+        Assert-WritableFile $file
+        try { $existing = [IO.Compression.ZipFile]::OpenRead($file.FullName) }
+        catch { throw "Cannot read $output.zip. Move it aside or use -PackageName Orbit-test. $_" }
+        try { Assert-PackageFiles $file.FullName @($existing.Entries | ForEach-Object FullName) }
+        finally { $existing.Dispose() }
+    }
+}
+
+if ($Zip) { Add-Type -AssemblyName System.IO.Compression.FileSystem }
+Assert-PublishDestination
+
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 $cargo = Join-Path $cargoBin 'cargo.exe'
 foreach ($tool in 'rustup.exe', 'cargo.exe', 'rustc.exe') {
@@ -80,10 +130,10 @@ $oldTargetDir = $env:CARGO_TARGET_DIR
 $oldReaderHash = $env:ORBIT_READER_SHA256
 try {
     $env:PATH = "$cargoBin;$oldPath"
-    $env:CARGO_TARGET_DIR = Join-Path $v2 'target'
+    $env:CARGO_TARGET_DIR = Join-Path $root 'target'
     $env:ORBIT_READER_SHA256 = $null
     if ($env:CARGO_BUILD_TARGET) {
-        throw 'Unset CARGO_BUILD_TARGET so Cargo writes native binaries to v2\target\release.'
+        throw 'Unset CARGO_BUILD_TARGET so Cargo writes native binaries to target\release.'
     }
 
     Push-Location -LiteralPath $desktop
@@ -97,7 +147,7 @@ try {
     }
     finally { Pop-Location }
 
-    Push-Location -LiteralPath $v2
+    Push-Location -LiteralPath $root
     try {
         & $cargo build --locked --release --workspace --features orbit-desktop/custom-protocol
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)." }
@@ -118,10 +168,11 @@ finally {
 }
 
 # Only this build's files belong in the archive, even when republishing.
-$stage = Join-Path ([IO.Path]::GetTempPath()) ('opencode\Orbit-v2-' + [guid]::NewGuid().ToString('N'))
+$stage = Join-Path ([IO.Path]::GetTempPath()) ('opencode\Orbit-' + [guid]::NewGuid().ToString('N'))
+$archive = "$stage.zip"
 try {
     [void] [IO.Directory]::CreateDirectory($stage)
-    foreach ($name in 'orbit-desktop.exe', 'orbit-reader.exe', 'orbit-cli.exe', 'orbit-mcp.exe') {
+    foreach ($name in $executables) {
         $source = Join-Path $release $name
         Assert-X64Executable $source
         [IO.File]::Copy($source, (Join-Path $stage $name))
@@ -130,29 +181,27 @@ try {
     if ((Get-FileHash -LiteralPath $stagedReader -Algorithm SHA256).Hash -ne $readerHash) {
         throw 'The staged orbit-reader.exe does not match the desktop build. Publish again.'
     }
-    $readme = Join-Path $v2 'README.md'
-    if ([IO.File]::Exists($readme)) { [IO.File]::Copy($readme, (Join-Path $stage 'README.md')) }
+    [IO.File]::Copy((Join-Path $root 'docs\GUIDE.md'), (Join-Path $stage 'README.md'))
     $sample = Join-Path $stage 'opencode.mcp.example.json'
+    if ($Zip) {
+        Write-McpExample $sample 'C:\Orbit'
+        [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive)
+    }
     Write-McpExample $sample $output
 
+    Assert-PublishDestination
     [void] [IO.Directory]::CreateDirectory($output)
     foreach ($source in [IO.Directory]::EnumerateFiles($stage)) {
         [IO.File]::Copy($source, (Join-Path $output ([IO.Path]::GetFileName($source))), $true)
     }
-    Write-Host "Published Orbit v2 to $output"
+    Write-Host "Published Orbit to $output"
 
     if ($Zip) {
-        Write-McpExample $sample 'C:\Orbit-v2'
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $archive = "$stage.zip"
-        try {
-            [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive)
-            [IO.File]::Copy($archive, "$output.zip", $true)
-            Write-Host "Created $output.zip"
-        }
-        finally { [IO.File]::Delete($archive) }
+        [IO.File]::Copy($archive, "$output.zip", $true)
+        Write-Host "Created $output.zip"
     }
 }
 finally {
+    if ($Zip) { [IO.File]::Delete($archive) }
     if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
 }

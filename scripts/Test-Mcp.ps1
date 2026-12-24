@@ -1,14 +1,14 @@
-# After building v2: powershell -File .\v2\scripts\Test-Mcp.ps1 [-BinDir path]
+# After Publish.ps1: .\scripts\Test-Mcp.ps1 [-BinDir path]
 [CmdletBinding()]
 param([string]$BinDir)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if (-not $BinDir) { $BinDir = Join-Path $PSScriptRoot '..\target\debug' }
+if (-not $BinDir) { $BinDir = Join-Path $PSScriptRoot '..\dist\Orbit' }
 $cli = (Get-Item -LiteralPath (Join-Path $BinDir 'orbit-cli.exe')).FullName
 $mcp = (Get-Item -LiteralPath (Join-Path $BinDir 'orbit-mcp.exe')).FullName
 $run = [guid]::NewGuid().ToString('N')
-$sandbox = Join-Path ([IO.Path]::GetTempPath()) "opencode\orbit-v2-mcp-$run"
+$sandbox = Join-Path ([IO.Path]::GetTempPath()) "opencode\orbit-mcp-$run"
 $volume = Join-Path $sandbox 'Test files'
 $privateVolume = Join-Path $sandbox 'Test files private'
 $filename = "Report 100%_$([char]0x6771)$([char]0x4eac).bin"
@@ -27,7 +27,7 @@ function Start-Orbit([string]$Binary, [string]$Arguments) {
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.StandardOutputEncoding = [Text.Encoding]::UTF8
-    $start.EnvironmentVariables['ORBIT_V2_INDEX_DIR'] = Join-Path $sandbox 'index'
+    $start.EnvironmentVariables['ORBIT_STORE_DIR'] = Join-Path $sandbox 'index'
     return [Diagnostics.Process]::Start($start)
 }
 
@@ -173,7 +173,7 @@ function Test-McpSession([string]$Share) {
     try {
         Invoke-Rpc 'tools/list' @{} -32002
         $init = Invoke-Rpc 'initialize' @{
-            protocolVersion = '2025-11-25'; capabilities = @{}; clientInfo = @{ name = 'orbit-test'; version = '2.0' }
+            protocolVersion = '2025-11-25'; capabilities = @{}; clientInfo = @{ name = 'orbit-test'; version = 'test' }
         }
         Assert-True ($init.protocolVersion -eq '2025-11-25' -and $init.serverInfo.name -eq 'orbit') 'Unexpected MCP handshake'
         Send-Frame @{ jsonrpc = '2.0'; method = 'notifications/initialized' }
@@ -212,6 +212,6 @@ try {
     New-Fixture
     Test-McpSession
     Test-McpSession -Share $volume
-    Write-Host 'PASS Orbit v2 MCP: handshake, privacy, six read-only tools, invalid requests and shutdown'
+    Write-Host 'PASS Orbit MCP: handshake, privacy, six read-only tools, invalid requests and shutdown'
 }
 finally { Remove-Item -LiteralPath $sandbox -Recurse -Force }

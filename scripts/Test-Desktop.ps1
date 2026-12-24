@@ -11,7 +11,7 @@ param([string]$BinDir, [string]$Seed)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if (!$BinDir) { $BinDir = Join-Path $PSScriptRoot '..\..\dist\Orbit-v2' }
+if (!$BinDir) { $BinDir = Join-Path $PSScriptRoot '..\dist\Orbit' }
 if (!$Seed) { $Seed = Join-Path $env:USERPROFILE '.config\opencode\chrome-seed\Local State' }
 if (!(Test-Path -LiteralPath $Seed -PathType Leaf) -or (Get-Item -LiteralPath $Seed).Length -lt 3) {
     throw 'Missing Local State seed; refusing to launch WebView2.'
@@ -25,7 +25,7 @@ foreach ($hive in 'HKCU:', 'HKLM:') {
         $key = "$hive\Software\Policies\Microsoft\Edge\WebView2\$setting"
         if (Test-Path -LiteralPath $key) {
             foreach ($name in (Get-Item -LiteralPath $key).GetValueNames()) {
-                if ($name -in '*', 'orbit-desktop.exe', 'app.orbit.disk.v2') {
+                if ($name -in '*', 'orbit-desktop.exe', 'app.orbit.disk') {
                     throw 'WebView2 policy may override the seeded test profile. Refusing to launch.'
                 }
             }
@@ -44,7 +44,7 @@ function Start-Orbit([string]$Name, [string]$Arguments) {
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $bin $Name), $Arguments)
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $temp
-    $start.EnvironmentVariables['ORBIT_V2_INDEX_DIR'] = $index
+    $start.EnvironmentVariables['ORBIT_STORE_DIR'] = $index
     # WebView2 supplies Chromium's --user-data-dir under the chosen user data folder.
     $start.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = $profile
     $start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--force-renderer-accessibility'
