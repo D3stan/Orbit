@@ -1,8 +1,8 @@
 #requires -Version 5.1
-# After Publish.ps1: .\v2\scripts\Test-Package.ps1 -BinDir .\dist\Orbit-v2 [-ZipPath .\dist\Orbit-v2.zip]
+# After Publish.ps1: .\scripts\Test-Package.ps1 [-BinDir .\dist\Orbit] [-ZipPath .\dist\Orbit.zip]
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$BinDir,
+    [string]$BinDir = (Join-Path $PSScriptRoot '..\dist\Orbit'),
     [string]$ZipPath
 )
 
@@ -20,7 +20,7 @@ function Assert-True([bool]$Condition, [string]$Message) {
 $BinDir = (Get-Item -LiteralPath $BinDir).FullName
 $cli = Join-Path $BinDir 'orbit-cli.exe'
 $example = 'opencode.mcp.example.json'
-$portableCommand = 'C:\Orbit-v2\orbit-mcp.exe'
+$portableCommand = 'C:\Orbit\orbit-mcp.exe'
 $required = 'orbit-desktop.exe', 'orbit-reader.exe', 'orbit-cli.exe', 'orbit-mcp.exe', 'README.md', $example
 
 function Test-Example([string]$Json, [string[]]$Commands) {
@@ -34,10 +34,14 @@ function Test-Example([string]$Json, [string[]]$Commands) {
         "$example must launch only orbit-mcp.exe without any shares or flags."
 }
 
+Assert-True ([IO.Directory]::GetFileSystemEntries($BinDir).Count -eq $required.Count) 'Unexpected package entry count.'
 foreach ($name in $required) {
     $path = Join-Path $BinDir $name
     Assert-True ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -gt 0) "Missing or empty: $path"
 }
+$guide = Join-Path $PSScriptRoot '..\docs\GUIDE.md'
+Assert-True ((Get-FileHash -LiteralPath (Join-Path $BinDir 'README.md')).Hash -eq (Get-FileHash -LiteralPath $guide).Hash) `
+    'Packaged README.md differs from docs\GUIDE.md.'
 Test-Example ([IO.File]::ReadAllText((Join-Path $BinDir $example))) @((Join-Path $BinDir 'orbit-mcp.exe'), $portableCommand)
 if ($ZipPath) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -66,7 +70,7 @@ if ($ZipPath) {
     Write-Host 'PASS ZIP: exact file list, matching executable and README hashes, portable MCP example.'
 }
 
-$sandbox = Join-Path ([IO.Path]::GetTempPath()) "opencode\orbit-v2-package-$([guid]::NewGuid().ToString('N'))"
+$sandbox = Join-Path ([IO.Path]::GetTempPath()) "opencode\orbit-package-$([guid]::NewGuid().ToString('N'))"
 $volume = Join-Path $sandbox 'Test files'
 $index = Join-Path $sandbox 'index'
 
@@ -75,7 +79,7 @@ function Test-ReaderPair([string]$Directory, [int]$Expected) {
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Directory 'orbit-desktop.exe'), '--verify-reader')
     $start.WorkingDirectory = $Directory
     $start.UseShellExecute = $false
-    $start.EnvironmentVariables['ORBIT_V2_INDEX_DIR'] = $index
+    $start.EnvironmentVariables['ORBIT_STORE_DIR'] = $index
     $process = [Diagnostics.Process]::Start($start)
     try {
         Assert-True ($process.WaitForExit(10000)) 'Desktop pairing check timed out.'
@@ -93,7 +97,7 @@ function Invoke-Cli([string]$Command, [string]$Options) {
     if ($Command -ne 'volumes') { $start.Arguments += " `"$volume`" $Options" }
     $start.WorkingDirectory = $sandbox
     $start.UseShellExecute = $false
-    $start.EnvironmentVariables['ORBIT_V2_INDEX_DIR'] = $index
+    $start.EnvironmentVariables['ORBIT_STORE_DIR'] = $index
     $start.EnvironmentVariables['LOCALAPPDATA'] = $sandbox
     $start.RedirectStandardOutput = $true
     $start.StandardOutputEncoding = [Text.Encoding]::UTF8
@@ -177,6 +181,6 @@ try {
     [IO.File]::WriteAllBytes((Join-Path $volume 'new.bin'), [byte[]]::new(64))
     Test-Scan
     Assert-True ((Invoke-Cli find 'old.bin').Count -eq 0) 'Deleted file survived rescan.'
-    Write-Host 'PASS Orbit v2 portable package: files, MCP example, standard scan, queries, rescan and source integrity.'
+    Write-Host 'PASS Orbit portable package: files, MCP example, standard scan, queries, rescan and source integrity.'
 }
 finally { Remove-Item -LiteralPath $sandbox -Recurse -Force }
