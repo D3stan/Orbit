@@ -7,7 +7,7 @@ mod tests;
 
 use anyhow::{Context, Result, ensure};
 use categories::Kind;
-use orbit_core::{Item, ROOT};
+use orbit_core::{Item, ROOT, Search};
 use rusqlite::Connection;
 use scope::Scope;
 use serde_json::{Value, json};
@@ -55,7 +55,7 @@ fn groups(groups: Groups, allocated: bool, count: &str) -> Vec<Value> {
 }
 
 pub fn file_types(db: &Connection, within: i64, allocated: bool) -> Result<Value> {
-    let mut scope = Scope::new(db, within)?;
+    let mut scope = Scope::new(db, within, &[])?;
     let mut totals = Groups::new();
     // Reparse files count once like any other indexed file; never follow links.
     let mut stmt = db.prepare("SELECT parent,name,bytes,disk FROM nodes WHERE dir=0")?;
@@ -131,6 +131,7 @@ impl Query {
             let dir = row.get::<_, bool>(1)?;
             let parent = row.get(2)?;
             if row.get::<_, bool>(7)?
+                || scope::ambiguous(name)
                 || if dir {
                     categories::protected_dir(&categories::lower(name))
                 } else {
@@ -259,13 +260,18 @@ pub fn cleanup(
     db: &Connection,
     within: i64,
     allocated: bool,
-    min_bytes: i64,
-    limit: usize,
-    mut offset: usize,
+    search: &Search,
     now: i64,
+    protected: &[i64],
 ) -> Result<Value> {
+    let Search {
+        min_bytes,
+        limit,
+        mut offset,
+        ..
+    } = *search;
     ensure!((1..=500).contains(&limit), "Invalid page size");
-    let mut scope = Scope::new(db, within)?;
+    let mut scope = Scope::new(db, within, protected)?;
     let query = Query {
         allocated,
         min_bytes,
@@ -275,7 +281,7 @@ pub fn cleanup(
     let mut matches = query.scan(db, &mut scope, None, rank(offset), true)?;
     // An enclosing folder may have been ranked before we saw its first VM,
     // protected entry or reparse point. Reconsider the remaining descendants.
-    if scope.finish_protection() {
+    if scope.finish_protection(protected.len()) {
         matches = query.scan(db, &mut scope, None, rank(offset), false)?;
     }
     let total: usize = matches.groups.values().map(|t| t.count).sum();

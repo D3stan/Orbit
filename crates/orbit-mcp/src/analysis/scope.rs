@@ -10,14 +10,21 @@ const CACHE_SIZE: usize = 32768;
 
 pub(super) fn validate(name: &str) -> Result<()> {
     ensure!(
-        !name.is_empty()
-            && !name.ends_with(['.', ' '])
-            && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
-            && !name.chars().any(char::is_control)
+        !matches!(name, "" | "." | "..")
+            && !name.contains(['\\', '/', ':', '\0'])
             && name.encode_utf16().count() <= 255,
         "Invalid indexed path component"
     );
     Ok(())
+}
+
+// NTFS can hold names that ordinary Windows path handling would reinterpret.
+// Keep them in aggregate totals, but never suggest them or their parent trees.
+pub(super) fn ambiguous(name: &str) -> bool {
+    name.ends_with(['.', ' ']) || name.chars().any(|c| {
+        c.is_control() || matches!(c, '*' | '?' | '"' | '<' | '>' | '|'
+            | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
 }
 
 struct Folder {
@@ -50,7 +57,7 @@ pub(super) struct Scope<'db> {
 }
 
 impl<'db> Scope<'db> {
-    pub(super) fn new(db: &'db Connection, within: i64) -> Result<Self> {
+    pub(super) fn new(db: &'db Connection, within: i64, protected: &[i64]) -> Result<Self> {
         let volume: String = db.query_row(
             "SELECT root FROM meta WHERE EXISTS(SELECT 1 FROM nodes WHERE id=5 AND parent=0 AND dir=1 AND reparse=0)",
             [], |r| r.get(0),
@@ -69,7 +76,7 @@ impl<'db> Scope<'db> {
         for component in volume.split('\\').skip(1) {
             validate(component)?;
             root.name = component.to_ascii_lowercase();
-            root.protected |= categories::protected_dir(&root.name);
+            root.protected |= ambiguous(component) || categories::protected_dir(&root.name);
         }
         let mut scope = Self {
             volume,
@@ -77,7 +84,7 @@ impl<'db> Scope<'db> {
             root,
             lookup: db.prepare("SELECT parent,name,reparse FROM nodes WHERE id=? AND dir=1")?,
             cache: HashMap::new(),
-            unsafe_folders: HashSet::new(),
+            unsafe_folders: protected.iter().copied().collect(),
         };
         scope.folder(within)?;
         Ok(scope)
@@ -126,7 +133,10 @@ impl<'db> Scope<'db> {
                         .is_some();
                 let folder = Folder {
                     visible: parent.visible || child == self.within,
-                    protected: parent.protected || reparse || categories::protected_dir(&name),
+                    protected: parent.protected
+                        || reparse
+                        || ambiguous(&name)
+                        || categories::protected_dir(&name),
                     covered,
                     length,
                     name,
@@ -169,8 +179,8 @@ impl<'db> Scope<'db> {
         Ok(())
     }
 
-    pub(super) fn finish_protection(&mut self) -> bool {
-        if !self.unsafe_folders.is_empty() {
+    pub(super) fn finish_protection(&mut self, initially_protected: usize) -> bool {
+        if self.unsafe_folders.len() > initially_protected {
             self.cache.clear();
             return true;
         }

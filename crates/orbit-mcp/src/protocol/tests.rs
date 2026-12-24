@@ -90,10 +90,21 @@ fn handshake_errors_notifications_and_discovery() {
     assert_eq!(r[2]["id"], "init");
     assert_eq!(r[3]["error"]["code"], -32600);
     let tools = r[4]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 9);
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        let params = &tool["inputSchema"]["properties"];
+        if params.get("path").is_some() {
+            assert_eq!(params["path"]["type"], "string");
+            assert_eq!(params["sortBy"]["default"], "allocated");
+            assert_eq!(params["sortBy"]["enum"], json!(["allocated", "logical"]));
+        }
+        if params.get("limit").is_some() {
+            assert_eq!(params["offset"]["default"], 0);
+            assert_eq!(params["limit"]["maximum"], 500);
+        }
     }
     let browse = tools.iter().find(|t| t["name"] == "orbit_browse").unwrap();
     assert_eq!(

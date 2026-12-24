@@ -2,6 +2,24 @@ use super::*;
 
 const NOW: i64 = 1_800_000_000;
 
+fn cleanup(
+    db: &Connection,
+    within: i64,
+    allocated: bool,
+    min_bytes: i64,
+    limit: usize,
+    offset: usize,
+    now: i64,
+) -> Result<Value> {
+    let search = Search {
+        min_bytes,
+        limit,
+        offset,
+        ..Default::default()
+    };
+    super::cleanup(db, within, allocated, &search, now, &[])
+}
+
 fn fixture() -> Result<Connection> {
     let db = Connection::open_in_memory()?;
     db.execute_batch(
@@ -228,16 +246,7 @@ fn file_summaries_count_each_file_once_including_unknowns() -> Result<()> {
 fn refuse_invalid_paths_and_cycles_even_when_resolving_ancestors() -> Result<()> {
     let db = fixture()?;
     db.execute_batch("INSERT INTO nodes VALUES(6,5,'a',1,1,1,1,1,0),(7,6,'b',1,1,1,1,1,0),(8,7,'x.tmp',0,1,1,1,1,0);")?;
-    for invalid in [
-        "",
-        "..",
-        r"..\private",
-        "a/b",
-        "C:",
-        "test\n",
-        "name.",
-        "a\0b",
-    ] {
+    for invalid in ["", "..", r"..\private", "a/b", "C:", "a\0b"] {
         db.execute("UPDATE nodes SET name=? WHERE id=6", [invalid])?;
         assert!(cleanup(&db, ROOT, true, 0, 10, 0, NOW).is_err());
         assert!(file_types(&db, ROOT, false).is_err());
@@ -249,6 +258,46 @@ fn refuse_invalid_paths_and_cycles_even_when_resolving_ancestors() -> Result<()>
         r"UPDATE nodes SET parent=5 WHERE id=6; UPDATE nodes SET name='..\secret.tmp' WHERE id=8;",
     )?;
     assert!(cleanup(&db, ROOT, true, 0, 10, 0, NOW).is_err());
+    Ok(())
+}
+
+#[test]
+fn unusual_ntfs_names_count_without_becoming_cleanup_suggestions() -> Result<()> {
+    let db = fixture()?;
+    db.execute_batch(
+        "INSERT INTO nodes VALUES
+        (6,5,'build',1,30,30,1,3,0),(7,6,'name.',1,10,10,1,1,0),
+        (8,7,'hidden.tmp',0,10,10,1,1,0),(9,6,'safe.tmp',0,10,10,1,1,0),
+        (10,6,'odd .txt ',0,10,10,1,1,0),(11,5,'other',1,10,10,1,1,0),
+        (12,11,'safe.mp4',0,10,10,1,1,0),(13,5,'odd\nname.tmp',0,1,1,1,1,0);",
+    )?;
+    let page = cleanup(&db, ROOT, true, 0, 10, 0, NOW)?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["name"], "safe.tmp");
+    assert_eq!(file_types(&db, ROOT, true)?["items"][0]["files"], 3);
+    assert_eq!(file_types(&db, 11, true)?["items"][0]["category"], "video");
+    assert_eq!(cleanup(&db, 11, true, 0, 10, 0, NOW)?["total"], 0);
+    Ok(())
+}
+
+#[test]
+fn repository_markers_protect_the_checkout_and_leave_siblings_reviewable() -> Result<()> {
+    for is_dir in [false, true] {
+        let db = fixture()?;
+        db.execute_batch(
+            "INSERT INTO nodes VALUES
+            (6,5,'build',1,100,100,1,2,0),(7,6,'project',1,80,80,1,1,0),
+            (8,7,'source.rs',0,80,80,1,1,0),(9,6,'scratch.tmp',0,20,20,1,1,0),
+            (10,5,'InstallerService.exe',0,200,200,1,1,0);",
+        )?;
+        db.execute(
+            "INSERT INTO nodes VALUES(11,7,'.git',?,0,0,1,0,0)",
+            [is_dir],
+        )?;
+        let page = cleanup(&db, ROOT, true, 0, 10, 0, NOW)?;
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["name"], "scratch.tmp");
+    }
     Ok(())
 }
 

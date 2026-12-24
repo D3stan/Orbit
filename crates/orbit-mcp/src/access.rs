@@ -114,13 +114,17 @@ impl Shares {
         };
         let mut volumes: Vec<_> = roots
             .iter()
-            .filter_map(|v| self.read(v, catalog::summary).ok())
+            .filter_map(|v| self.read(v, |db, _| catalog::summary(db)).ok())
             .collect();
         volumes.sort_by_cached_key(|s| s.volume.to_uppercase());
         Ok(volumes)
     }
 
-    pub fn read<T>(&self, volume: &str, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub fn read<T>(
+        &self,
+        volume: &str,
+        query: impl FnOnce(&Connection, &[i64]) -> Result<T>,
+    ) -> Result<T> {
         ensure!(self.allows(volume), "Root not shared");
         let db = storage::open(volume, false)?;
         self.read_snapshot(&db, volume, query)
@@ -130,7 +134,7 @@ impl Shares {
         &self,
         db: &Connection,
         volume: &str,
-        query: impl FnOnce(&Connection) -> Result<T>,
+        query: impl FnOnce(&Connection, &[i64]) -> Result<T>,
     ) -> Result<T> {
         // Each catalog function issues its own BEGIN. Keep this SELECT positioned
         // on its first row so SQLite holds the same read snapshot across that BEGIN,
@@ -142,10 +146,12 @@ impl Shares {
         )?;
         let mut rows = check.query((volume, self.include_elevated))?;
         ensure!(rows.next()?.is_some(), "Index not shared");
-        if self.filtered(volume) {
-            exclusions::install(db, volume, &self.excluded)?;
-        }
-        let result = query(db);
+        let protected = if self.filtered(volume) {
+            exclusions::install(db, volume, &self.excluded)?
+        } else {
+            Vec::new()
+        };
+        let result = query(db, &protected);
         drop(rows);
         result
     }
@@ -180,7 +186,7 @@ mod tests {
         let reader =
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let shares = Shares::parse(["--share", "Z:"].into_iter().map(Into::into))?.unwrap();
-        let summary = shares.read_snapshot(&reader, "Z:", |db| {
+        let summary = shares.read_snapshot(&reader, "Z:", |db, _| {
             // Commit on another connection after the grant check, before catalog's BEGIN.
             writer.execute_batch(
                 "BEGIN;
@@ -194,7 +200,7 @@ mod tests {
         assert!(!summary.journal);
         assert!(
             shares
-                .read_snapshot(&reader, "Z:", |_| -> Result<()> {
+                .read_snapshot(&reader, "Z:", |_, _| -> Result<()> {
                     panic!("elevated index should be rejected before running the query")
                 })
                 .is_err()

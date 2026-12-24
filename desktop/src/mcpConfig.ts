@@ -11,8 +11,11 @@ function invalidPart(part: string) {
   return !part || part.length > 255 || /[\p{Cc}\p{Cs}<>:"|?*]|[. ]$/u.test(part) || device.test(part);
 }
 
+// Match the server's conservative case mapping for exclusions only.
+const exclusionKey = (path: string) => path.split('\\').map(part => part.replace(/[. ]+$/, '').toLowerCase().toUpperCase()).join('\\');
+
 export function parseExclusions(text: string, selected: Summary[]) {
-  const roots = selected.map(scan => scan.volume.toUpperCase());
+  const roots = selected.map(scan => exclusionKey(scan.volume));
   const paths: string[] = [];
   for (const [index, line] of text.split(/\r?\n/).entries()) {
     if (!line) continue;
@@ -21,7 +24,7 @@ export function parseExclusions(text: string, selected: Summary[]) {
     if (line.length > 32767 || !/^[a-z]:(?:\\|$)/i.test(path) || path.split('\\').slice(1).some(invalidPart)) {
       return { error: at + 'Use an absolute Windows folder path without . or .. segments or invalid names.' };
     }
-    const key = path.toUpperCase();
+    const key = exclusionKey(path);
     // Check every root, including separately shared folders inside a shared drive.
     if (roots.some(root => root === key || root.startsWith(key + '\\'))) {
       return { error: at + 'This would exclude an entire selected scan. Uncheck that scan instead.' };

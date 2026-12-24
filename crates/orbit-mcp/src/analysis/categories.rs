@@ -68,7 +68,13 @@ pub(super) fn protected_dir(name: &str) -> bool {
     name.starts_with('$')
         || matches!(
             name,
-            "windows"
+            ".git"
+                | ".hg"
+                | ".svn"
+                | ".bzr"
+                | ".jj"
+                | "_darcs"
+                | "windows"
                 | "windows.old"
                 | "windowsapps"
                 | "winsxs"
@@ -81,6 +87,11 @@ pub(super) fn protected_dir(name: &str) -> bool {
                 | "config.msi"
                 | "program files"
                 | "program files (x86)"
+                | "programdata"
+                | "programs"
+                | "installer"
+                | "installer cache"
+                | "installshield installation information"
                 | "package cache"
                 | "msocache"
         )
@@ -88,6 +99,8 @@ pub(super) fn protected_dir(name: &str) -> bool {
 
 pub(super) fn protected_file(name: &str) -> bool {
     name.starts_with('$')
+        // Linked worktrees and submodules use a file in place of the directory.
+        || name.eq_ignore_ascii_case(".git")
         || name.eq_ignore_ascii_case("pagefile.sys")
         || name.eq_ignore_ascii_case("swapfile.sys")
         || name.eq_ignore_ascii_case("hiberfil.sys")
@@ -196,6 +209,28 @@ pub(super) fn age(now: i64, modified: i64) -> Option<i64> {
     }
 }
 
+fn installer_exe(stem: &str) -> bool {
+    let stem = lower(stem);
+    if stem.contains("unins") || stem.contains("repair") {
+        return false;
+    }
+    // Require a whole installer token, allowing trailing versions and architectures.
+    // This excludes helpers such as SetupHost.exe and installer-service.exe.
+    for token in stem.rsplit([' ', '-', '_', '.', '(', ')']) {
+        match token {
+            "setup" | "installer" => return true,
+            "" | "x86" | "x64" | "arm64" | "win32" | "win64" => continue,
+            _ => {
+                let version = token.strip_prefix('v').unwrap_or(token);
+                if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn file(name: &str, now: i64, modified: i64) -> Option<Kind> {
     match extension(name).as_ref() {
         ext if virtual_disk(ext) => Some(VirtualDisk),
@@ -203,12 +238,74 @@ pub(super) fn file(name: &str, now: i64, modified: i64) -> Option<Kind> {
         "msi" | "msix" | "msixbundle" | "appx" | "appxbundle" | "exe"
             if age(now, modified).is_some_and(|days| days >= 90) =>
         {
-            let name = lower(name);
-            (!name.ends_with(".exe")
-                || (name.contains("setup") || name.contains("installer"))
-                    && !name.contains("uninst"))
-            .then_some(Installer)
+            let (stem, ext) = name.rsplit_once('.')?;
+            (!ext.eq_ignore_ascii_case("exe") || installer_exe(stem)).then_some(Installer)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_metadata_includes_git_pointer_files() {
+        for name in [".Git", ".hg", ".svn", ".bzr", ".jj", "_darcs"] {
+            assert!(protected_dir(&lower(name)), "{name}");
+        }
+        assert!(protected_file(".GIT"));
+        assert!(!protected_file(".gitignore"));
+        assert!(!protected_dir(".github"));
+    }
+
+    #[test]
+    fn application_and_repair_dirs_leave_development_caches_eligible() {
+        for name in [
+            "ProgramData",
+            "Programs",
+            "Installer",
+            "Installer Cache",
+            "InstallShield Installation Information",
+            "Package Cache",
+        ] {
+            assert!(protected_dir(&lower(name)), "{name}");
+        }
+        for (parent, name) in [
+            ("local", "npm-cache"),
+            (".nuget", "packages"),
+            ("pip", "cache"),
+            (".cargo", "registry"),
+        ] {
+            assert!(!protected_dir(parent) && !protected_dir(name));
+            assert!(directory(parent, name) == Some(Cache));
+        }
+    }
+
+    #[test]
+    fn old_installers_require_a_likely_name_and_ninety_full_days() {
+        let now = 1_800_000_000;
+        let cutoff = now - 90 * 86400;
+        for name in [
+            "Setup.EXE",
+            "App-Setup-x64-1.2.exe",
+            "Tool Installer (1).exe",
+            "App.MSI",
+        ] {
+            assert!(file(name, now, cutoff) == Some(Installer), "{name}");
+            for modified in [cutoff + 1, 0, now + 1] {
+                assert!(file(name, now, modified).is_none(), "{name}");
+            }
+        }
+        for name in [
+            "SetupHost.exe",
+            "installer-service.exe",
+            "MySetupHelper.exe",
+            "uninstaller.exe",
+            "Uninstall-Setup.exe",
+            "Repair_Installer.exe",
+        ] {
+            assert!(file(name, now, cutoff).is_none(), "{name}");
+        }
     }
 }

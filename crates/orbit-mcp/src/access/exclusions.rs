@@ -7,8 +7,10 @@ use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn key(path: &str) -> String {
+    // Use both case mappings: e.g. ẞ lowercases to ß, whose uppercase is SS.
+    // Overmatching ambiguous spellings is safe for exclusions, never grants.
     path.split('\\')
-        .map(|s| s.trim_end_matches([' ', '.']).to_uppercase())
+        .map(|s| s.trim_end_matches([' ', '.']).to_lowercase().to_uppercase())
         .collect::<Vec<_>>()
         .join("\\")
 }
@@ -22,20 +24,25 @@ fn resolve(
 ) -> Result<(BTreeSet<i64>, BTreeMap<i64, usize>)> {
     let mut roots = BTreeSet::new();
     let mut ancestors = BTreeMap::new();
-    let mut children = db.prepare("SELECT id,name FROM main.nodes WHERE parent=? AND id<>5")?;
+    let mut children = db.prepare("SELECT id,name,dir FROM main.nodes WHERE parent=? AND id<>5")?;
     for path in paths.iter().filter(|p| within(volume, p)) {
         let mut ids = vec![ROOT];
-        for (depth, part) in path[volume.len() + 1..].split('\\').enumerate() {
+        let mut parts = path[volume.len() + 1..].split('\\').enumerate().peekable();
+        while let Some((depth, part)) = parts.next() {
             let mut next = vec![];
             for parent in ids {
                 if roots.contains(&parent) {
                     continue;
                 }
+                // Even if the final component is absent, avoid recommending
+                // an enclosing folder in a saved (possibly stale) snapshot.
+                ancestors.insert(parent, depth);
                 let mut rows = children.query([parent])?;
                 while let Some(row) = rows.next()? {
-                    if key(row.get_ref(1)?.as_str()?) == part {
+                    if (parts.peek().is_none() || row.get::<_, bool>(2)?)
+                        && key(row.get_ref(1)?.as_str()?) == part
+                    {
                         next.push(row.get(0)?);
-                        ancestors.insert(parent, depth);
                     }
                 }
             }
@@ -49,7 +56,7 @@ fn resolve(
     Ok((roots, ancestors))
 }
 
-pub(super) fn install(db: &Connection, volume: &str, paths: &BTreeSet<String>) -> Result<()> {
+pub(super) fn install(db: &Connection, volume: &str, paths: &BTreeSet<String>) -> Result<Vec<i64>> {
     // A forged name containing a separator could otherwise impersonate a path
     // whose real parent has been hidden. Do not serve such a filtered store.
     ensure!(db.query_row(
@@ -57,8 +64,9 @@ pub(super) fn install(db: &Connection, volume: &str, paths: &BTreeSet<String>) -
             (name IN ('','.','..') OR instr(name,'\') OR instr(name,'/') OR instr(name,':') OR instr(name,char(0))))",
         [], |r| r.get::<_,bool>(0))?, "Invalid indexed component");
     let (roots, ancestors) = resolve(db, &key(volume), paths)?;
+    let protected = ancestors.keys().copied().collect();
     if roots.is_empty() {
-        return Ok(());
+        return Ok(protected);
     }
 
     // SQLite's query_only also blocks connection-private temporary tables.
@@ -72,7 +80,8 @@ pub(super) fn install(db: &Connection, volume: &str, paths: &BTreeSet<String>) -
     db.execute_batch("PRAGMA query_only=OFF")?;
     let result = project(db, roots, ancestors);
     db.execute_batch("PRAGMA query_only=ON")?;
-    result
+    result?;
+    Ok(protected)
 }
 
 fn project(db: &Connection, roots: BTreeSet<i64>, ancestors: BTreeMap<i64, usize>) -> Result<()> {
@@ -120,6 +129,25 @@ mod tests {
     use rusqlite::OpenFlags;
 
     #[test]
+    fn unicode_variants_match_excluded_components_and_other_scan_roots() -> Result<()> {
+        let shares = Shares::parse(
+            ["--share-all", "--exclude", r"Z:\Straße\Docs"]
+                .into_iter()
+                .map(Into::into),
+        )?
+        .unwrap();
+        assert!(shares.filtered(r"Z:\STRAẞE"));
+        assert!(!shares.allows(r"Z:\STRAẞE\docs\Work"));
+        assert!(shares.allows(r"Z:\STRASSE\Docs2"));
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE nodes(id INTEGER PRIMARY KEY, parent INTEGER, name TEXT, dir INTEGER);
+            INSERT INTO nodes VALUES(6,5,'STRAẞE',1),(7,6,'DOCS',1),(8,5,'Straße',1),(9,8,'Docs',1);")?;
+        let (roots, _) = resolve(&db, "Z:", &shares.excluded)?;
+        assert_eq!(roots, BTreeSet::from([7, 9]));
+        Ok(())
+    }
+
+    #[test]
     fn filtered_snapshot_rebuilds_ancestors_without_mutating_index() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.sqlite");
@@ -156,7 +184,8 @@ mod tests {
         .unwrap();
         assert!(!shares.allows(r"Z:\PUBLIC\Été\team"));
         assert!(shares.allows(r"Z:\PUBLIC\Été2"));
-        shares.read_snapshot(&db, "Z:", |db| {
+        shares.read_snapshot(&db, "Z:", |db, protected| {
+            assert_eq!(protected, [ROOT, 6]);
             assert_eq!(
                 db.pragma_query_value(None, "query_only", |r| r.get::<_, i32>(0))?,
                 1
