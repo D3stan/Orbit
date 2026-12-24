@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
-use orbit_core::{Entry, ROOT};
+use orbit_core::{Entry, NtfsEntry, ROOT};
 
 use super::{
     ATTRIBUTE_LIST, DATA, FILE_NAME, Geometry, ID_MASK, REPARSE_POINT, STANDARD_INFO, TreeChanged,
@@ -191,6 +191,21 @@ pub(super) struct ParsedEntry {
     pub entry: Entry,
     pub reference: FileRef,
     pub parent: FileRef,
+}
+
+impl ParsedEntry {
+    pub(super) fn into_ntfs(self) -> NtfsEntry {
+        NtfsEntry {
+            sequence: self.reference.sequence(),
+            // The root's self-reference is checked but isn't a parent link.
+            parent_sequence: if self.entry.id == ROOT {
+                0
+            } else {
+                self.parent.sequence()
+            },
+            entry: self.entry,
+        }
+    }
 }
 
 #[derive(Default)]

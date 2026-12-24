@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use orbit_core::NtfsEntry;
+
 use super::*;
 
 const MODIFIED: i64 = 1_690_000_000;
@@ -181,6 +183,19 @@ impl Disk {
 
     fn many(&mut self, ids: &[i64]) -> Result<Vec<Entry>> {
         Volume::new(self, &AtomicBool::new(false))?.read_many(ids)
+    }
+
+    fn read_ntfs(&mut self) -> Result<Vec<NtfsEntry>> {
+        let mut entries = Vec::new();
+        Volume::new(self, &AtomicBool::new(false))?.read_ntfs(&mut |item| {
+            entries.push(item);
+            Ok(())
+        })?;
+        Ok(entries)
+    }
+
+    fn many_ntfs(&mut self, ids: &[i64]) -> Result<Vec<NtfsEntry>> {
+        Volume::new(self, &AtomicBool::new(false))?.read_many_ntfs(ids)
     }
 }
 
@@ -421,7 +436,7 @@ fn scan_uses_the_same_control_record_for_mft_mapping_and_entry() -> Result<()> {
 
 // A complete, single-run image. Parent validation should never need to look
 // up a child or parent through FSCTL, even when the reference is invalid.
-fn simple_scan(setup: impl FnOnce(&mut Disk)) -> Result<Vec<Entry>> {
+fn simple_disk(setup: impl FnOnce(&mut Disk)) -> Disk {
     let mut disk = Disk::new(512, 1024, 512);
     disk.set(
         0,
@@ -440,9 +455,50 @@ fn simple_scan(setup: impl FnOnce(&mut Disk)) -> Result<Vec<Entry>> {
         let pos = 40 * disk.sector + id as usize * disk.size;
         disk.bytes[pos..pos + disk.size].copy_from_slice(&disk.records[&id]);
     }
+    disk
+}
+
+fn simple_scan(setup: impl FnOnce(&mut Disk)) -> Result<Vec<Entry>> {
+    let mut disk = simple_disk(setup);
     let result = disk.read();
     assert_eq!(disk.requests, [0]);
     result
+}
+
+#[test]
+fn identities_preserve_unknowns_and_exclude_the_root_self_link() -> Result<()> {
+    for root_sequence in [0, SEQUENCE] {
+        let mut disk = simple_disk(|disk| {
+            disk.use_record_sequence = true;
+            put(disk.edit(5), 16, root_sequence.to_le_bytes());
+            disk.set(16, 3, [name("parent")]);
+            put(disk.edit(16), 16, 0_u16.to_le_bytes());
+            disk.set(17, 1, [link_with_sequence("known", 1, 16, 42)]);
+            put(disk.edit(17), 16, u16::MAX.to_le_bytes());
+            disk.set(18, 1, [link_with_sequence("unknown", 1, 16, 0)]);
+        });
+        let items = disk.read_ntfs()?;
+        assert_eq!(disk.requests, [0]);
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| (i.entry.id, i.entry.parent_id, i.sequence, i.parent_sequence))
+                .collect::<Vec<_>>(),
+            [
+                (0, 5, SEQUENCE, SEQUENCE),
+                (5, 0, root_sequence, 0),
+                (16, 5, 0, SEQUENCE),
+                (17, 16, u16::MAX, 42),
+                (18, 16, SEQUENCE, 0),
+            ]
+        );
+        assert_eq!(disk.many_ntfs(&[0, 5, 16, 17, 18])?, items);
+        assert_eq!(
+            disk.many_ntfs(&[18, 17])?,
+            [items[4].clone(), items[3].clone()]
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -546,12 +602,18 @@ fn full_scan_uses_only_the_preferred_link_including_extension_and_retry() -> Res
         put(disk.edit(21), 32, reference(20));
     };
     set_links(&mut disk, 7);
-    let entries = disk.read()?;
-    let entry = entries.iter().find(|e| e.id == 20).unwrap();
-    assert_eq!((entry.name.as_str(), entry.parent_id), ("chosen", 18));
+    let entries = disk.read_ntfs()?;
+    let parent = entries.iter().find(|i| i.entry.id == 18).unwrap();
+    assert_eq!((parent.sequence, parent.parent_sequence), (7, SEQUENCE));
+    let item = entries.iter().find(|i| i.entry.id == 20).unwrap();
+    assert_eq!(
+        (item.entry.name.as_str(), item.entry.parent_id),
+        ("chosen", 18)
+    );
+    assert_eq!((item.sequence, item.parent_sequence), (SEQUENCE, 7));
     assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
     disk.requests.clear();
-    assert_eq!(disk.many(&[20])?[0], *entry);
+    assert_eq!(disk.many_ntfs(&[20])?[0], *item);
     assert_eq!(disk.requests, [20, 21, 18]);
     set_links(&mut disk, SEQUENCE);
     assert!(
@@ -639,10 +701,13 @@ fn preferred_win32_link_in_an_extension_beats_a_posix_base_link() -> Result<()> 
     let mut disk = fragmented(512, 1024, 512);
     // A file with several hard links can spill $FILE_NAME out of the base
     // without moving either standard information or the initial data extent.
+    disk.use_record_sequence = true;
+    let mut extension = list_item(FILE_NAME, 21, 0);
+    put(&mut extension, 22, 9_u16.to_le_bytes());
     let list = [
         list_item(STANDARD_INFO, 20, 0),
         list_item(FILE_NAME, 20, 0),
-        list_item(FILE_NAME, 21, 0),
+        extension,
         list_item(DATA, 20, 0),
     ]
     .concat();
@@ -658,16 +723,19 @@ fn preferred_win32_link_in_an_extension_beats_a_posix_base_link() -> Result<()> 
     );
     disk.edit(20)[18] = 2;
     disk.set(21, 1, [link("windows", 3, 5)]);
+    put(disk.edit(21), 16, 9_u16.to_le_bytes());
     put(disk.edit(21), 32, reference(20));
     let pos = (70 + 2 * 20 - 5) * 512;
     disk.bytes[pos..pos + 1024].copy_from_slice(&disk.records[&20]);
-    let entries = disk.read()?;
-    let file = entries.iter().find(|e| e.id == 20).unwrap();
+    let entries = disk.read_ntfs()?;
+    let item = entries.iter().find(|i| i.entry.id == 20).unwrap();
+    assert_eq!(item.sequence, SEQUENCE); // Base record, not extension 21.
+    let file = &item.entry;
     assert_eq!(
         (file.name.as_str(), file.parent_id, file.size),
         ("windows", 5, 2)
     );
-    assert_eq!(disk.many(&[20])?[0], *file);
+    assert_eq!(disk.many_ntfs(&[20])?[0], *item);
     // Even with a usable base name, don't trust a reused extension record.
     disk.edit(21)[38] ^= 1;
     assert!(disk.read().unwrap_err().is::<TreeChanged>());

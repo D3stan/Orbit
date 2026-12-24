@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use orbit_core::Entry;
+#[cfg(windows)]
+use orbit_core::NtfsEntry;
 
 use volume::{Device, Volume};
 
@@ -41,12 +43,25 @@ impl crate::Session {
     }
 
     pub fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>> {
-        check_cancel(cancel)?;
-        ensure!(
-            ids.iter().all(|id| (0..=ID_MASK).contains(id)),
-            "Invalid NTFS record number"
-        );
+        check_ids(ids, cancel)?;
         Volume::new(self, cancel)?.read_many(ids)
+    }
+
+    /// Stream base records with their own and the selected name's parent sequences.
+    /// Discard all output on error: a later record can invalidate an earlier link.
+    pub fn read_ntfs(
+        &mut self,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(NtfsEntry) -> Result<()>,
+    ) -> Result<()> {
+        Volume::new(self, cancel)?.read_ntfs(emit)
+    }
+
+    /// Read changed records in request order, checking their direct parents.
+    /// Missing records and extension records are omitted.
+    pub fn read_many_ntfs(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<NtfsEntry>> {
+        check_ids(ids, cancel)?;
+        Volume::new(self, cancel)?.read_many_ntfs(ids)
     }
 
     pub(crate) fn ioctl(&mut self, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize> {
@@ -76,16 +91,21 @@ pub fn read(
 
 /// Fetch changed records on one handle, omitting missing and extension records.
 pub fn read_many(drive: &str, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>> {
-    check_cancel(cancel)?;
+    check_ids(ids, cancel)?;
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let mut device = open(drive)?;
+    Volume::new(&mut *device, cancel)?.read_many(ids)
+}
+
+fn check_ids(ids: &[i64], cancel: &AtomicBool) -> Result<()> {
+    check_cancel(cancel)?;
     ensure!(
         ids.iter().all(|id| (0..=ID_MASK).contains(id)),
         "Invalid NTFS record number"
     );
-    let mut device = open(drive)?;
-    Volume::new(&mut *device, cancel)?.read_many(ids)
+    Ok(())
 }
 
 fn open(drive: &str) -> Result<Box<dyn Device>> {
