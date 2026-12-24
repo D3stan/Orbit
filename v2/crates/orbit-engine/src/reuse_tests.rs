@@ -97,6 +97,7 @@ struct Volume<'a> {
     stream: Option<&'a [NtfsEntry]>,
     current: BTreeMap<i64, NtfsEntry>,
     changes: Vec<JournalSlot>,
+    from: Cursor,
     start: Option<Cursor>,
     end: Cursor,
     fence: Cursor,
@@ -118,6 +119,7 @@ impl<'a> Volume<'a> {
             stream,
             current: current.iter().map(|r| (r.entry.id, r.clone())).collect(),
             changes: changes.to_vec(),
+            from: START,
             start: stream.map(|_| START),
             end: END,
             fence: END,
@@ -162,13 +164,13 @@ impl Reader for Volume<'_> {
             return Ok(vec![]);
         }
         // Only the explicit extended fixture can justify advancing past END.
-        if from == START && to == POST {
+        if from == self.from && to == POST && self.end != POST {
             return self
                 .extended
                 .take()
                 .context("Journal disconnected during replay");
         }
-        if from == START {
+        if from == self.from {
             assert_eq!(to, self.end);
             Ok(self.changes.clone())
         } else {
@@ -243,7 +245,13 @@ fn snapshot(db: &Connection) -> Result<Snapshot> {
     Ok(Snapshot {
         checkpoint: writer::checkpoint(db)?,
         root: catalog::get(db, ROOT)?,
-        items: catalog::search(db, &Search::default())?, // All fixtures fit on one page.
+        items: catalog::search(
+            db,
+            &Search {
+                limit: 500,
+                ..Default::default()
+            },
+        )?,
         history,
     })
 }
@@ -543,6 +551,66 @@ fn post_read_replacement_or_interference_invalidates_the_repair() -> Result<()> 
             });
             assert_rejected(&before, &mut reader)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_replacements_match_a_clean_scan_over_many_consecutive_refreshes() -> Result<()> {
+    // Several hundred children cross a 32-row insertion boundary. Keep the
+    // same index open so the next repair must use the newly saved identities.
+    const COUNT: i64 = 24;
+    let mut before = vec![root(), dir(SAFE, TOP, "safe")];
+    let mut db = clean(&before, START)?;
+    for step in 1..=12_u16 {
+        let mut after = vec![root(), dir(SAFE, TOP, "safe")];
+        let mut changes = Vec::new();
+        for i in 0..COUNT {
+            let id = 1000 + i * 20;
+            let name = format!("folder {i}");
+            let parent = (id, step);
+            let old = (id, step - 1);
+            after.push(dir(parent, TOP, &name));
+            changes.push(JournalSlot {
+                first: old.1.max(1),
+                last_directory: Some(true),
+                reused: step > 1,
+                ..change(parent, true)
+            });
+            for child in 1..=16 {
+                let key = (id + child, step);
+                let state = (child + i + i64::from(step)) % 4;
+                if state == 0 {
+                    continue;
+                }
+                let dest = if state == 3 { SAFE } else { parent };
+                after.push(file(key, dest, &format!("file {}", key.0), child));
+                // Some direct children were absent; new arrivals need journal
+                // coverage. The remaining old children need targeted reads.
+                if step == 1 || state != 2 {
+                    changes.push(change(key, false));
+                }
+            }
+        }
+        // Supply explicit deletes for children previously outside the repair.
+        for r in before.iter().filter(|r| r.entry.parent_id == SAFE.0) {
+            changes.push(JournalSlot {
+                deleted: true,
+                ..change((r.entry.id, r.sequence), false)
+            });
+        }
+        changes.sort_unstable_by_key(|s| s.id);
+        let mut reader = Volume::new(None, &after, &changes);
+        reader.from = writer::checkpoint(&db)?.unwrap();
+        let end = Cursor {
+            next_usn: START.next_usn + 65536 * i64::from(step),
+            ..START
+        };
+        reader.end = end;
+        reader.fence = end;
+        reader.run(&mut db)?;
+        assert_eq!(snapshot(&db)?, snapshot(&clean(&after, end)?)?);
+        before = after;
     }
     Ok(())
 }
