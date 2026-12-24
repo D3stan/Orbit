@@ -13,6 +13,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(test)]
+mod tests;
+
 const MAX_CHANGES: usize = 100_000;
 const MAX_SPAN: i64 = 256 * 1024 * 1024;
 type Progress<'a> = dyn FnMut(&str, u64) + 'a;
@@ -66,6 +69,10 @@ pub fn scan(
         !fast || volume.len() == 2,
         "Fast scans require a drive root"
     );
+    ensure!(
+        !fast || session.is_some(),
+        "Approve a reader session before starting a fast scan"
+    );
     let path = if volume.len() == 2 {
         format!("{volume}\\")
     } else {
@@ -84,13 +91,7 @@ pub fn scan(
         .context("Another scan of this location is already running")?;
     let mut db = storage::open(&volume, true)?;
     if fast {
-        let mut owned;
-        let reader = if let Some(client) = session {
-            client
-        } else {
-            owned = Client::start(&volume, cancel)?;
-            &mut owned
-        };
+        let reader = session.context("Missing approved reader session")?;
         scan_ntfs(&mut db, &volume, reader, force, cancel, progress)?;
     } else {
         progress("Scanning folders", 0);
@@ -111,25 +112,37 @@ pub fn scan(
     catalog::summary(&db)
 }
 
+// An expired journal can be recovered with one new baseline. A failed file
+// read must instead bubble up so that no partial result can become a deletion.
+#[derive(Debug)]
+struct Rebuild;
+
+impl std::fmt::Display for Rebuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The journal changed during the scan. Retry when disk activity slows.")
+    }
+}
+impl std::error::Error for Rebuild {}
+
 fn delta(
     reader: &mut impl Reader,
     from: Cursor,
     cancel: &AtomicBool,
 ) -> Result<(Vec<Entry>, Vec<i64>, Cursor)> {
     check(cancel)?;
-    let to = reader.capture()?;
+    let to = reader.capture().context(Rebuild)?;
     ensure!(
         to.serial == from.serial && to.journal_id == from.journal_id,
-        "Volume or journal has changed"
+        Rebuild
     );
     ensure!(
         from.next_usn >= 0
             && to.next_usn >= from.next_usn
             && to.next_usn - from.next_usn <= MAX_SPAN,
-        "Journal interval requires a rebuild"
+        Rebuild
     );
-    let ids = reader.changed(from, to, cancel)?;
-    ensure!(ids.len() <= MAX_CHANGES, "Too many changed files");
+    let ids = reader.changed(from, to, cancel).context(Rebuild)?;
+    ensure!(ids.len() <= MAX_CHANGES, Rebuild);
     check(cancel)?;
     let entries = if ids.is_empty() {
         vec![]
@@ -174,18 +187,38 @@ fn scan_ntfs(
             Ok((entries, deleted, to)) => {
                 check(cancel)?;
                 progress("Updating index", (entries.len() + deleted.len()) as u64);
-                if writer::update(db, &entries, &deleted, to, cancel).is_ok() {
-                    return Ok(());
-                }
                 check(cancel)?;
+                match writer::update(db, &entries, &deleted, to, cancel) {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                    Err(_) => check(cancel)?,
+                }
                 progress("Rechecking directory tree", 0);
             }
-            Err(_) => {
+            Err(error) if error.is::<Rebuild>() => {
                 check(cancel)?;
                 progress("Journal unavailable or reset. Rebuilding", 0);
             }
+            Err(error) => return Err(error),
         }
     }
+    match baseline(db, volume, reader, cancel, progress) {
+        Err(e) if e.is::<Rebuild>() => {
+            check(cancel)?;
+            progress("Journal changed during scan. Retrying once", 0);
+            baseline(db, volume, reader, cancel, progress)
+        }
+        result => result,
+    }
+}
+
+fn baseline(
+    db: &mut Connection,
+    volume: &str,
+    reader: &mut impl Reader,
+    cancel: &AtomicBool,
+    progress: &mut Progress<'_>,
+) -> Result<()> {
     check(cancel)?;
     let start = reader.capture().context(
         "A readable USN journal is required for safe fast scans. Use a standard scan instead.",

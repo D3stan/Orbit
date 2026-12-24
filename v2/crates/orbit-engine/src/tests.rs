@@ -1,0 +1,199 @@
+use super::*;
+use orbit_core::ROOT;
+use std::collections::VecDeque;
+
+fn at(next_usn: i64) -> Cursor {
+    Cursor {
+        journal_id: u64::MAX,
+        serial: 7,
+        next_usn,
+    }
+}
+
+fn record(id: i64, size: i64) -> Entry {
+    Entry {
+        id,
+        parent_id: if id == ROOT { 0 } else { ROOT },
+        name: if id == ROOT {
+            ".".into()
+        } else {
+            format!("{id}.bin")
+        },
+        is_directory: id == ROOT,
+        size,
+        allocated: size,
+        modified_utc: 123,
+        reparse: false,
+    }
+}
+
+#[derive(Default)]
+struct Mock {
+    cursors: VecDeque<Cursor>,
+    windows: Vec<(i64, i64)>,
+    reads: usize,
+    expired: usize,
+    dirty: Vec<i64>,
+    changes: Vec<Entry>,
+    disconnected: bool,
+}
+
+impl Reader for Mock {
+    fn capture(&mut self) -> Result<Cursor> {
+        self.cursors.pop_front().context("No journal available")
+    }
+
+    fn changed(&mut self, from: Cursor, to: Cursor, _: &AtomicBool) -> Result<Vec<i64>> {
+        self.windows.push((from.next_usn, to.next_usn));
+        if self.expired > 0 {
+            self.expired -= 1;
+            bail!("Journal trimmed");
+        }
+        Ok(self.dirty.clone())
+    }
+
+    fn read_many(&mut self, ids: &[i64], _: &AtomicBool) -> Result<Vec<Entry>> {
+        assert_eq!(ids, self.dirty);
+        ensure!(!self.disconnected, "Reader disconnected");
+        Ok(self.changes.clone())
+    }
+
+    fn read(&mut self, _: &AtomicBool, emit: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
+        self.reads += 1;
+        emit(record(ROOT, 0))?;
+        emit(record(42, 30))?;
+        emit(record(43, 10))
+    }
+}
+
+fn run(db: &mut Connection, r: &mut Mock, force: bool) -> Result<()> {
+    scan_ntfs(db, "Q:", r, force, &AtomicBool::new(false), &mut |_, _| {})
+}
+
+fn seeded() -> Result<Connection> {
+    let mut db = Connection::open_in_memory()?;
+    let mut r = Mock {
+        cursors: [at(0), at(10)].into(),
+        ..Mock::default()
+    };
+    run(&mut db, &mut r, false)?;
+    assert_eq!(catalog::summary(&db)?.bytes, 40);
+    Ok(db)
+}
+
+#[test]
+fn publishes_baseline_plus_changed_and_missing_records() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    let mut reader = Mock {
+        cursors: [at(10), at(20), at(20), at(30)].into(),
+        dirty: vec![42, 43, 44],
+        changes: vec![record(44, 2), record(42, 5)],
+        ..Mock::default()
+    };
+    run(&mut db, &mut reader, false)?;
+    assert_eq!(catalog::summary(&db)?.bytes, 7);
+    assert!(catalog::get(&db, 43).is_err());
+    assert_eq!(writer::checkpoint(&db)?, Some(at(20)));
+    reader.dirty.clear();
+    reader.changes.clear();
+    run(&mut db, &mut reader, false)?;
+    reader.dirty.push(44);
+    run(&mut db, &mut reader, false)?;
+    assert_eq!(catalog::summary(&db)?.bytes, 5);
+    assert_eq!(reader.reads, 1);
+    assert_eq!(reader.windows, [(10, 20), (20, 20), (20, 30)]);
+    assert_eq!(writer::checkpoint(&db)?, Some(at(30)));
+    Ok(())
+}
+
+#[test]
+fn journal_reset_or_large_interval_recovers_before_slot_reads() -> Result<()> {
+    for bad in [
+        at(1),
+        at(11 + MAX_SPAN),
+        Cursor {
+            journal_id: 6,
+            ..at(25)
+        },
+        Cursor {
+            serial: 5,
+            ..at(25)
+        },
+    ] {
+        let mut db = seeded()?;
+        let mut r = Mock {
+            cursors: [bad, at(100), at(150)].into(),
+            ..Mock::default()
+        };
+        run(&mut db, &mut r, false)?;
+        assert_eq!(r.windows, [(100, 150)]);
+        assert_eq!(r.reads, 1);
+        assert_eq!(writer::checkpoint(&db)?, Some(at(150)));
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_reconciliation_rolls_back_and_retry_is_bounded() -> Result<()> {
+    let mut db = seeded()?;
+    let mut r = Mock {
+        cursors: [at(20), at(30), at(40), at(50)].into(),
+        expired: 2,
+        ..Mock::default()
+    };
+    assert!(run(&mut db, &mut r, true).is_err());
+    assert_eq!(r.reads, 2);
+    assert_eq!(writer::checkpoint(&db)?, Some(at(10)));
+    assert_eq!(catalog::summary(&db)?.bytes, 40);
+    r.expired = 1;
+    r.cursors = [at(60), at(70), at(80), at(90)].into();
+    run(&mut db, &mut r, true)?;
+    assert_eq!(r.reads, 4);
+    assert_eq!(writer::checkpoint(&db)?, Some(at(90)));
+    Ok(())
+}
+
+#[test]
+fn incomplete_and_unexpected_responses_never_delete_records() -> Result<()> {
+    let mut db = seeded()?;
+    for (dirty, changes, disconnected) in [
+        (vec![42, 43], vec![], true),
+        (vec![42], vec![record(99, 1)], false),
+        (vec![42], vec![record(42, 1), record(42, 2)], false),
+        (vec![ROOT], vec![], false),
+    ] {
+        let mut r = Mock {
+            cursors: [at(20), at(30), at(40)].into(),
+            dirty,
+            changes,
+            disconnected,
+            ..Mock::default()
+        };
+        assert!(run(&mut db, &mut r, false).is_err());
+        assert_eq!(r.reads, 0);
+        assert_eq!(writer::checkpoint(&db)?, Some(at(10)));
+        assert_eq!(catalog::summary(&db)?.bytes, 40);
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_between_read_and_commit_keeps_old_snapshot() -> Result<()> {
+    let mut db = seeded()?;
+    let mut r = Mock {
+        cursors: [at(20)].into(),
+        dirty: vec![42],
+        ..Mock::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let result = scan_ntfs(&mut db, "Q:", &mut r, false, &cancel, &mut |phase, _| {
+        if phase == "Updating index" {
+            cancel.store(true, Ordering::Release);
+        }
+    });
+    assert!(result.is_err());
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(writer::checkpoint(&db)?, Some(at(10)));
+    assert_eq!(catalog::summary(&db)?.bytes, 40);
+    Ok(())
+}
