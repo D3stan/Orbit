@@ -126,7 +126,7 @@ async function run() {
     });
     assert.ok(valid, 'Missing or invalid Local State seed; refusing to start a browser.');
     context = await chromium.launchPersistentContext(profile, {
-      executablePath, headless: true, viewport: large, deviceScaleFactor: 1,
+      executablePath, headless: true, viewport: large, deviceScaleFactor: process.argv[3] === '--demo' ? 3 : 1,
       locale: 'en-US', timezoneId: 'UTC', colorScheme: 'dark', reducedMotion: 'reduce', serviceWorkers: 'block',
     });
     context.setDefaultTimeout(10000);
