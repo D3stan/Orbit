@@ -55,6 +55,21 @@ fn interval(
     Ok(slots)
 }
 
+// Once a replay starts on a live session, later captures must be monotonic.
+// A stale saved checkpoint may require a rebuild; a change while reading the
+// live interval must never silently restart on a different journal.
+fn recapture(reader: &mut impl Reader, end: Cursor, cancel: &AtomicBool) -> Result<Cursor> {
+    check(cancel)?;
+    let latest = reader.capture(cancel).map_err(journal_error)?;
+    ensure!(
+        latest.serial == end.serial
+            && latest.journal_id == end.journal_id
+            && latest.next_usn >= end.next_usn,
+        "The volume or journal changed during the targeted read. No changes were saved."
+    );
+    Ok(latest)
+}
+
 // None means a *completed* read omitted the requested record. Never construct
 // a batch from a partial response, or infer disappearance from a parent delete.
 type Records = BTreeMap<i64, Option<NtfsEntry>>;
@@ -353,14 +368,7 @@ pub(super) fn collect(
             Err(error) if error.is::<TreeChanged>() && attempt < REPLAY_ATTEMPTS => {
                 // The helper returned a complete typed race reply. A partial
                 // stream or I/O failure is terminal, never evidence of churn.
-                check(cancel)?;
-                *latest = reader.capture(cancel).map_err(journal_error)?;
-                ensure!(
-                    latest.serial == end.serial
-                        && latest.journal_id == end.journal_id
-                        && latest.next_usn >= end.next_usn,
-                    "The journal changed during the targeted read"
-                );
+                *latest = recapture(reader, end, cancel)?;
                 progress("Rechecking changed directories", 0);
                 continue;
             }
@@ -370,8 +378,7 @@ pub(super) fn collect(
             "Rechecked additional children",
             (batch.records.len() - slots.len()) as u64,
         );
-        check(cancel)?;
-        *latest = reader.capture(cancel).map_err(journal_error)?;
+        *latest = recapture(reader, end, cancel)?;
         if *latest != end {
             let tail = interval(reader, end, *latest, cancel)?;
             let mut interference = 0;
