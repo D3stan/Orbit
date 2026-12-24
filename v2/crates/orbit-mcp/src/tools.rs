@@ -278,3 +278,71 @@ impl Tool {
         encode(&items)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate(name: &str, mut args: Value) -> Result<Value, Failure> {
+        lookup(name)
+            .unwrap()
+            .validate(args.as_object_mut().unwrap())?;
+        Ok(args)
+    }
+
+    #[test]
+    fn parent_strings_and_safe_legacy_integers() {
+        for (parent, expected) in [
+            (json!(0), "0"),
+            (json!(SAFE_MAX), "9007199254740991"),
+            (json!("9007199254740992"), "9007199254740992"),
+            (json!("9223372036854775807"), "9223372036854775807"),
+        ] {
+            let args = validate("orbit_browse", json!({"volume":"C:", "parent":parent})).unwrap();
+            assert_eq!(args["parent"], expected);
+        }
+        for parent in [
+            json!(-1),
+            json!(SAFE_MAX + 1),
+            json!(5.0),
+            json!(null),
+            json!("-0"),
+            json!("+5"),
+            json!("05"),
+            json!(" 5"),
+            json!("9223372036854775808"),
+        ] {
+            assert!(matches!(
+                validate("orbit_browse", json!({"volume":"C:", "parent":parent})),
+                Err(Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn reject_unknown_wrong_type_and_out_of_range_arguments() {
+        for (name, args) in [
+            ("orbit_volumes", json!({"extra":"secret"})),
+            ("orbit_browse", json!({"volume":"C:","limit":501})),
+            (
+                "orbit_browse",
+                json!({"volume":"C:","offset":2147483648_i64}),
+            ),
+            ("orbit_find", json!({"volume":"C:","query":" \t"})),
+            ("orbit_find", json!({"volume":"C:","query":"x".repeat(513)})),
+            (
+                "orbit_find",
+                json!({"volume":"C:","query":"x","beforeUtc":253402300800_i64}),
+            ),
+            (
+                "orbit_largest",
+                json!({"volume":"C:","filesOnly":true,"foldersOnly":true}),
+            ),
+            ("orbit_largest", json!({"volume":"C:","foldersOnly":"true"})),
+            ("orbit_stale_folders", json!({"volume":"C:","days":18251})),
+            ("orbit_growth", json!({"volume":"C:","days":0})),
+        ] {
+            assert!(matches!(validate(name, args), Err(Invalid(_))), "{name}");
+        }
+    }
+}

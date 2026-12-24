@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
 mod request;
+#[cfg(test)]
+mod tests;
 
 const MAX_REQUEST: usize = 256 * 1024;
 const MAX_RESULT: usize = 1024 * 1024;
