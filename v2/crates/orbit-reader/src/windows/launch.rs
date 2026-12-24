@@ -82,7 +82,7 @@ fn runas(_: PathBuf, _: String) -> Result<OwnedHandle> {
     bail!("Elevation disabled in tests")
 }
 
-pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<Pipe> {
+pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<(Pipe, VolumeGuid)> {
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
     crate::require_unprivileged()?;
@@ -128,7 +128,7 @@ pub(crate) fn launch(drive: &str, cancel: &AtomicBool) -> Result<Pipe> {
         "The reader does not match the selected drive or Orbit version"
     );
     check_cancel(cancel)?;
-    Ok(pipe)
+    Ok((pipe, guid))
 }
 
 #[cfg(test)]

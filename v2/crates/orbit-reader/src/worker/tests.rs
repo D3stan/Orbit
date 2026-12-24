@@ -53,11 +53,22 @@ fn mock() -> Metadata {
     }
 }
 
-fn session(metadata: Metadata) -> Result<(Client, thread::JoinHandle<Result<()>>)> {
-    session_with(metadata, |letter| {
-        assert_eq!(letter, b'Q');
-        VolumeGuid::parse(GUID)
+fn resolve(letter: u8) -> Result<VolumeGuid> {
+    assert_eq!(letter, b'Q');
+    VolumeGuid::parse(GUID)
+}
+
+fn mock_client(server: Pipe) -> Result<Client> {
+    Ok(Client {
+        pipe: Some(server),
+        drive: DRIVE.into(),
+        guid: VolumeGuid::parse(GUID)?,
+        resolve,
     })
+}
+
+fn session(metadata: Metadata) -> Result<(Client, thread::JoinHandle<Result<()>>)> {
+    session_with(metadata, resolve)
 }
 
 fn session_with(
@@ -72,13 +83,7 @@ fn session_with(
         Instant::now() + Duration::from_secs(3),
     )?;
     assert_eq!(hello, Packet::Hello(b'Q'));
-    Ok((
-        Client {
-            pipe: Some(server),
-            drive: DRIVE.into(),
-        },
-        handle,
-    ))
+    Ok((mock_client(server)?, handle))
 }
 
 #[test]
@@ -236,10 +241,7 @@ fn partial_consumption_and_cancellation_close_session() -> Result<()> {
 #[test]
 fn cancellation_abandons_a_pending_checkpoint_and_closes_the_pipe() -> Result<()> {
     let (server, worker) = test_pair()?;
-    let mut client = Client {
-        pipe: Some(server),
-        drive: DRIVE.into(),
-    };
+    let mut client = mock_client(server)?;
     let cancel = AtomicBool::new(false);
     thread::scope(|scope| -> Result<()> {
         let capture = scope.spawn(|| client.capture_cancellable(&cancel));

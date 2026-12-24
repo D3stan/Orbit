@@ -154,3 +154,43 @@ fn changed_rejects_an_interval_for_a_different_volume() -> Result<()> {
     assert!(worker.join().unwrap().is_err());
     Ok(())
 }
+
+#[test]
+fn a_client_only_remap_blocks_the_request() -> Result<()> {
+    let mut metadata = mock();
+    metadata.capture = |_| panic!("request crossed remapped client drive");
+    let (mut client, worker) = session(metadata)?;
+    client.resolve = |_| bail!("volume unavailable");
+    let error = client.capture().unwrap_err();
+    assert_eq!(error.to_string(), "volume unavailable");
+    assert!(client.pipe.is_none());
+    worker.join().unwrap()
+}
+
+#[test]
+fn a_queued_batch_is_discarded_if_the_client_mapping_changes() -> Result<()> {
+    let (mut client, worker) = session(mock())?;
+    // The worker still sees the approved volume. The client sees it before
+    // sending the request and when receiving the first batch, then loses it.
+    client.resolve = |letter| {
+        thread_local!(static CHECKS: Cell<u8> = const { Cell::new(0) });
+        CHECKS.set(CHECKS.get() + 1);
+        if CHECKS.get() <= 2 {
+            resolve(letter)
+        } else {
+            VolumeGuid::parse(OTHER_GUID)
+        }
+    };
+    let mut seen = 0;
+    let error = client
+        .read(&AtomicBool::new(false), &mut |_| {
+            seen += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "The selected volume changed");
+    assert_eq!(seen, MAX_ENTRIES);
+    assert!(client.pipe.is_none());
+    let _ = worker.join().unwrap();
+    Ok(())
+}
