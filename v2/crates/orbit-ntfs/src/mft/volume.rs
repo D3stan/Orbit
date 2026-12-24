@@ -50,24 +50,41 @@ impl Directories {
         Ok(dir)
     }
 
-    fn check(&mut self, parsed: &ParsedEntry, record_count: i64) -> Result<()> {
+    fn check_directory(&mut self, parsed: &ParsedEntry) -> Result<()> {
         if parsed.entry.is_directory {
             self.observe(parsed.reference)?.present = true;
         }
         // The root's public parent is 0. Its on-disk self-reference can still
         // supply a sequence when the header has none.
-        let parent = parsed.parent.id();
-        if parsed.entry.id == ROOT {
-            if parent == 0 {
-                return Ok(());
-            }
-            ensure!(parent == ROOT, "Invalid NTFS root parent");
+        if parsed.entry.id == ROOT && parsed.parent.id() != 0 {
+            ensure!(parsed.parent.id() == ROOT, "Invalid NTFS root parent");
+            self.observe(parsed.parent)?;
         }
+        Ok(())
+    }
+
+    fn check(&mut self, parsed: &ParsedEntry, record_count: i64) -> Result<()> {
+        self.check_directory(parsed)?;
+        if parsed.entry.id != ROOT {
+            let parent = parsed.parent.id();
+            ensure!(
+                parent < record_count,
+                "NTFS parent directory {parent} is outside the MFT. Retry the scan."
+            );
+            self.observe(parsed.parent)?;
+        }
+        Ok(())
+    }
+
+    fn missing(&self, id: i64) -> bool {
+        self.0.get(&id).is_some_and(|dir| !dir.present)
+    }
+
+    fn require_if_referenced(&self, id: i64) -> Result<()> {
         ensure!(
-            parent < record_count,
-            "NTFS parent directory {parent} is outside the MFT. Retry the scan."
+            !self.missing(id),
+            "Missing NTFS parent directory {id}. Retry the scan."
         );
-        self.observe(parsed.parent)?;
         Ok(())
     }
 
@@ -158,9 +175,30 @@ impl<'a> Volume<'a> {
     pub(super) fn read_many(&mut self, ids: &[i64]) -> Result<Vec<Entry>> {
         let mut scratch = vec![0; 16 + self.geo.record_size];
         let mut entries = Vec::new();
+        let mut directories = Directories::default();
+        let record_count = self.geo.mft_len / self.geo.record_size as i64;
         for &id in ids {
             if let Some(parsed) = self.read_one(id, &mut scratch)? {
+                directories.check(&parsed, record_count)?;
                 entries.push(parsed.entry);
+            }
+        }
+        // A requested slot that was missing or a file cannot also serve as a
+        // parent. Rereading it could pick up a different incarnation.
+        for &id in ids {
+            check_cancel(self.cancel)?;
+            directories.require_if_referenced(id)?;
+        }
+        // Only confirm the direct parent, once per slot. Its own ancestors
+        // need not be in this change set, and it isn't part of the output.
+        for entry in &entries {
+            check_cancel(self.cancel)?;
+            let id = entry.parent_id;
+            if directories.missing(id) {
+                if let Some(parent) = self.read_one(id, &mut scratch)? {
+                    directories.check_directory(&parent)?;
+                }
+                directories.require_if_referenced(id)?;
             }
         }
         check_cancel(self.cancel)?;
