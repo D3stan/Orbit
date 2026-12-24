@@ -1,4 +1,4 @@
-//! Synthetic NTFS records and volume layout derived from Tests/MftChecks.cs.
+//! Synthetic NTFS records and volume layout for offline parser checks.
 //! No native handles, user files, elevation or volume access are needed.
 
 use std::collections::BTreeMap;

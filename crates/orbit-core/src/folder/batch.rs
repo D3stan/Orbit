@@ -96,7 +96,7 @@ impl<'a> Record<'a> {
         }
         let record = self.id & RECORD_MASK;
         let id = if record == 0 {
-            // Preserve v1's deterministic path IDs on FAT, ReFS and providers
+            // Derive deterministic path IDs on FAT, ReFS and providers
             // without usable IDs. Keep them outside the NTFS record range.
             let hash = self.name.iter().fold(parent_id as u64, |hash, &c| {
                 (hash ^ u64::from(c)).wrapping_mul(1_099_511_628_211)

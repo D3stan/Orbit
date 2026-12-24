@@ -165,7 +165,7 @@ pub(crate) fn pipe_name(nonce: &str) -> Result<Vec<u16>> {
             && nonce.bytes().any(|c| c != b'0'),
         "Invalid reader pipe name"
     );
-    Ok(wide(format!(r"\\.\pipe\Orbit.v2.Reader.{nonce}")))
+    Ok(wide(format!(r"\\.\pipe\Orbit.Reader.{nonce}")))
 }
 
 pub(crate) struct Pipe {
