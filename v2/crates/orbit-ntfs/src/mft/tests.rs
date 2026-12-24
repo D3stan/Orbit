@@ -114,7 +114,7 @@ struct Disk {
     short_read: bool,
     short_control: bool,
     use_record_sequence: bool,
-    cancel_after_request: Option<Arc<AtomicBool>>,
+    cancel_after_request: Option<(usize, Arc<AtomicBool>)>,
 }
 
 impl Disk {
@@ -197,7 +197,9 @@ impl Device for Disk {
         assert_eq!(code, 0x90068);
         let request = i64::from_le_bytes(input.try_into().unwrap());
         self.requests.push(request);
-        if let Some(cancel) = &self.cancel_after_request {
+        if let Some((count, cancel)) = &self.cancel_after_request
+            && self.requests.len() == *count
+        {
             cancel.store(true, Ordering::Relaxed);
         }
         let (&id, rec) = self
@@ -516,6 +518,9 @@ fn full_scan_uses_only_the_preferred_link_including_extension_and_retry() -> Res
     let entry = entries.iter().find(|e| e.id == 20).unwrap();
     assert_eq!((entry.name.as_str(), entry.parent_id), ("chosen", 18));
     assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
+    disk.requests.clear();
+    assert_eq!(disk.many(&[20])?[0], *entry);
+    assert_eq!(disk.requests, [20, 21, 18]);
     set_links(&mut disk, SEQUENCE);
     assert!(
         disk.read()
@@ -523,8 +528,8 @@ fn full_scan_uses_only_the_preferred_link_including_extension_and_retry() -> Res
             .to_string()
             .contains("sequences for directory 18")
     );
-    // Journal batches are partial; they must not require a complete tree.
-    assert_eq!(disk.many(&[20])?[0], *entry);
+    let err = disk.many(&[20]).unwrap_err();
+    assert!(err.to_string().contains("sequences for directory 18"));
     Ok(())
 }
 
@@ -594,6 +599,109 @@ fn crosses_four_mib_boundary_without_per_record_requests() -> Result<()> {
 }
 
 #[test]
+fn bulk_checks_only_distinct_direct_parents_and_preserves_order() -> Result<()> {
+    let mut disk = Disk::new(512, 1024, 512);
+    // Neither the root nor the grandparent is part of this change set.
+    disk.set(16, 3, [link("parent", 1, 12)]);
+    disk.set(17, 1, [link("first", 1, 16)]);
+    disk.set(18, 3, [link("other parent", 1, 12)]);
+    disk.set(19, 3, [link_with_sequence("second", 1, 16, 0)]);
+    disk.set(20, 1, [link("third", 1, 18)]);
+    disk.set(21, 0, [name("deleted")]);
+    let entries = disk.many(&[20, 21, 19, 22, 17, 19])?;
+    assert_eq!(
+        entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [20, 19, 17, 19]
+    );
+    assert_eq!(disk.requests[..6], [20, 21, 19, 22, 17, 19]);
+    disk.requests[6..].sort_unstable();
+    assert_eq!(disk.requests[6..], [16, 18]);
+    Ok(())
+}
+
+#[test]
+fn bulk_checks_directory_sequences_in_either_order_and_outside_batch() -> Result<()> {
+    for ids in [&[17, 18][..], &[18, 17], &[17]] {
+        let mut disk = Disk::new(512, 1024, 512);
+        disk.use_record_sequence = true;
+        disk.set(5, 3, [name(".")]);
+        disk.set(17, 1, [link("child", 1, 18)]);
+        disk.set(18, 3, [name("parent")]);
+        for sequence in [SEQUENCE, 0] {
+            put(disk.edit(18), 16, sequence.to_le_bytes());
+            disk.requests.clear();
+            let entries = disk.many(ids)?;
+            assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), ids);
+            assert_eq!(disk.requests.iter().filter(|&&id| id == 18).count(), 1);
+        }
+        put(disk.edit(18), 16, (SEQUENCE + 1).to_le_bytes());
+        let err = disk.many(ids).unwrap_err();
+        assert!(err.to_string().contains("sequences for directory 18"));
+    }
+    Ok(())
+}
+
+#[test]
+fn bulk_checks_root_self_reference_when_only_the_child_changed() -> Result<()> {
+    let mut disk = Disk::new(512, 1024, 512);
+    disk.use_record_sequence = true;
+    disk.set(17, 1, [name("child")]);
+    for (parent, sequence) in [(5, SEQUENCE), (0, 0)] {
+        disk.set(5, 3, [link_with_sequence(".", 1, parent, sequence)]);
+        put(disk.edit(5), 16, 0_u16.to_le_bytes());
+        assert_eq!(disk.many(&[17])?.len(), 1);
+    }
+    disk.set(5, 3, [link_with_sequence(".", 1, 5, 1)]);
+    put(disk.edit(5), 16, 0_u16.to_le_bytes());
+    let err = disk.many(&[17]).unwrap_err();
+    assert!(err.to_string().contains("sequences for directory 5"));
+    disk.set(5, 3, [link(".", 1, 12)]);
+    let err = disk.many(&[17]).unwrap_err();
+    assert!(err.to_string().contains("Invalid NTFS root parent"));
+    Ok(())
+}
+
+#[test]
+fn bulk_rejects_conflicting_children_even_with_unknown_sequences() {
+    let mut disk = Disk::new(512, 1024, 512);
+    disk.use_record_sequence = true;
+    disk.set(16, 3, [name("parent")]);
+    put(disk.edit(16), 16, 0_u16.to_le_bytes());
+    disk.set(17, 1, [link("first", 1, 16)]);
+    disk.set(18, 1, [link_with_sequence("unknown", 1, 16, 0)]);
+    disk.set(19, 1, [link_with_sequence("last", 1, 16, 1)]);
+    let err = disk.many(&[17, 18, 19]).unwrap_err();
+    assert!(err.to_string().contains("sequences for directory 16"));
+    assert_eq!(disk.requests, [17, 18, 19]);
+}
+
+#[test]
+fn bulk_rejects_missing_and_non_directory_parents_without_rereading_requests() {
+    let mut disk = Disk::new(512, 1024, 512);
+    disk.set(5, 3, [name(".")]);
+    disk.set(16, 0, [name("deleted")]);
+    disk.set(17, 1, [name("file")]);
+    disk.set(18, 3, [name("extension")]);
+    put(disk.edit(18), 32, reference(17));
+    disk.set(19, 3, []);
+    disk.edit(19)[18] = 0;
+    // Slot 20 is absent; FSCTL returns a lower in-use record. 25 is past EOF.
+    for parent in [16, 17, 18, 19, 20, 25] {
+        disk.set(21, 1, [link_with_sequence("child", 1, parent, 0)]);
+        for ids in [&[21][..], &[21, parent], &[parent, 21]] {
+            disk.requests.clear();
+            let err = disk.many(ids).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("NTFS parent directory {parent}"))
+            );
+            let count = disk.requests.iter().filter(|&&id| id == parent).count();
+            assert_eq!(count, usize::from(parent < disk.count));
+        }
+    }
+}
+
+#[test]
 fn bulk_preserves_48_bit_ids_and_accepts_restored_trailers() -> Result<()> {
     let mut disk = Disk::new(512, 1024, 512);
     let id = 0xffff_8000_0000;
@@ -602,6 +710,7 @@ fn bulk_preserves_48_bit_ids_and_accepts_restored_trailers() -> Result<()> {
     disk.clusters = 1 << 50;
     disk.set(5, 3, [name(".")]);
     disk.set(16, 0, [name("deleted")]);
+    disk.set(parent, 3, [name("parent")]);
     disk.set(
         id,
         1,
@@ -622,7 +731,7 @@ fn bulk_preserves_48_bit_ids_and_accepts_restored_trailers() -> Result<()> {
             reparse: false,
         }]
     );
-    assert_eq!(disk.requests, [16, 17, id]);
+    assert_eq!(disk.requests, [16, 17, id, parent]);
     disk.edit(id)[16] ^= 1;
     assert!(disk.many(&[id]).is_err());
     assert!(disk.many(&[-1]).is_err());
@@ -663,6 +772,7 @@ fn invalid_mapping_pairs_and_incomplete_reads_fail() {
 #[test]
 fn validates_attribute_bounds_and_limits_metadata_reads() {
     let mut disk = Disk::new(512, 1024, 512);
+    disk.set(5, 3, [name(".")]);
     let mut bad_name = name("bad");
     put(&mut bad_name, 16, u32::MAX.to_le_bytes());
     let mut bad_stream = named(DATA, &[], "ads");
@@ -687,6 +797,7 @@ fn validates_attribute_bounds_and_limits_metadata_reads() {
 #[test]
 fn validates_usa_before_mutation_and_accepts_legacy_record_headers() -> Result<()> {
     let mut disk = Disk::new(512, 1024, 512);
+    disk.set(5, 3, [name(".")]);
     disk.set(17, 1, [name("legacy")]);
     let original = disk.records[&17].clone();
     for (pos, value) in [
@@ -713,6 +824,7 @@ fn validates_usa_before_mutation_and_accepts_legacy_record_headers() -> Result<(
 #[test]
 fn malformed_records_and_geometry_fail() {
     let mut disk = Disk::new(512, 1024, 512);
+    disk.set(5, 3, [name(".")]);
     disk.set(17, 1, [name("mixed fixups")]);
     put(disk.edit(17), 510, [0; 2]);
     assert!(disk.many(&[17]).is_err());
@@ -732,6 +844,7 @@ fn malformed_records_and_geometry_fail() {
 #[test]
 fn hardlinks_are_counted_once_and_standard_info_overrides_name_time() -> Result<()> {
     let mut disk = Disk::new(512, 1024, 512);
+    disk.set(11, 3, [name("parent")]);
     let mut first = link("first", 3, 11);
     put(&mut first, 24 + 16, (FILETIME - 10_000_000).to_le_bytes());
     let names = [
@@ -760,6 +873,7 @@ fn root_and_orphan_safeguards() -> Result<()> {
     disk.set(5, 3, [name(".")]);
     disk.edit(5)[56 + 24 + 6] ^= 1;
     assert!(disk.many(&[5]).is_err());
+    disk.set(5, 3, [name(".")]);
     disk.set(17, 1, []);
     assert!(disk.many(&[17]).is_err());
     disk.edit(17)[18] = 0;
@@ -787,13 +901,23 @@ fn cancellation_and_consumer_errors_stop_io() -> Result<()> {
     assert_eq!(emitted, 1);
     cancel.store(false, Ordering::Relaxed);
     disk.requests.clear();
-    disk.cancel_after_request = Some(cancel.clone());
+    disk.cancel_after_request = Some((1, cancel.clone()));
     assert!(
         Volume::new(&mut disk, &cancel)?
             .read_many(&[5, 17])
             .is_err()
     );
     assert_eq!(disk.requests, [5]);
+    for count in [1, 2] {
+        cancel.store(false, Ordering::Relaxed);
+        disk.requests.clear();
+        disk.cancel_after_request = Some((count, cancel.clone()));
+        let err = Volume::new(&mut disk, &cancel)?
+            .read_many(&[17])
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(disk.requests, [17, 5][..count]);
+    }
     Ok(())
 }
 
