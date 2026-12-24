@@ -348,20 +348,25 @@ pub fn growth(db: &Connection, days: i64, limit: usize) -> Result<Comparison> {
         return Ok(result);
     }
 
-    // Join on both identity and path. Moves and replacement records appear as
-    // separate removals and additions, even if their sizes are unchanged.
-    let mut stmt = tx.prepare(
+    // Match known Fast generations too: a new directory may have exactly the
+    // old path and slot. Legacy snapshots have only the ID and path to go by.
+    let generation = if crate::history_has_sequence(&tx)? {
+        "AND (ifnull(n.sequence,0)=0 OR ifnull(o.sequence,0)=0 OR n.sequence=o.sequence)"
+    } else {
+        ""
+    };
+    let mut stmt = tx.prepare(&format!(
         "WITH changes(id,path,previous,current) AS (
              SELECT n.id,n.path,coalesce(o.bytes,0),n.bytes FROM history n
-             LEFT JOIN history o ON o.day=?1 AND o.id=n.id AND o.path=n.path WHERE n.day=?2
+             LEFT JOIN history o ON o.day=?1 AND o.id=n.id AND o.path=n.path {generation} WHERE n.day=?2
              UNION ALL
              SELECT o.id,o.path,o.bytes,0 FROM history o WHERE o.day=?1 AND NOT EXISTS (
-                 SELECT 1 FROM history n WHERE n.day=?2 AND n.id=o.id AND n.path=o.path
+                 SELECT 1 FROM history n WHERE n.day=?2 AND n.id=o.id AND n.path=o.path {generation}
              )
          )
          SELECT path,previous,current,current-previous AS delta FROM changes
          WHERE previous<>current ORDER BY abs(current-previous) DESC,path,id LIMIT ?3",
-    )?;
+    ))?;
     let mut rows = stmt.query((baseline, current, limit.min(i64::MAX as usize)))?;
     while let Some(row) = rows.next()? {
         result.changes.push(Change {

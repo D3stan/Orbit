@@ -2,13 +2,16 @@
 //! the writer retains directory accumulators and one bounded batch of bindings.
 
 mod history;
+mod ntfs;
 mod tree;
+
+pub use ntfs::{Prior, ntfs_checkpoint};
 
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-use orbit_core::{Cursor, Entry, ROOT};
+use orbit_core::{Cursor, Entry, NtfsEntry, ROOT};
 use rusqlite::{Connection, OptionalExtension, Statement, TransactionBehavior, ffi, params};
 use std::{
     ffi::{c_int, c_void},
@@ -17,10 +20,12 @@ use std::{
 };
 
 // Version zero includes both empty databases and the original unversioned
-// layout. Version one is that same layout, marked on the first successful write.
-const SCHEMA_VERSION: i64 = 1;
+// layout. Version one marked that layout. Version two supports Fast directory
+// sequences; older writers must not advance a checkpoint without updating them.
+const SCHEMA_VERSION: i64 = 2;
 
 const REPLACE_NODES: &str = "
+    DROP TABLE IF EXISTS ntfs_directories;
     DROP TABLE IF EXISTS nodes;
     CREATE TABLE nodes(
         id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL,
@@ -98,12 +103,7 @@ fn build_large_indexes(db: &Connection, cache: i64) -> Result<()> {
 pub fn checkpoint(db: &Connection) -> Result<Option<Cursor>> {
     version(db)?;
     // Cancellation of a first scan can leave just an empty SQLite file.
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !exists {
+    if !table_exists(db, "meta")? {
         return Ok(None);
     }
     let row = db
@@ -121,6 +121,14 @@ pub fn checkpoint(db: &Connection) -> Result<Option<Cursor>> {
             serial: serial?.parse().ok()?,
         })
     }))
+}
+
+fn table_exists(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
 }
 
 /// Replace the index in one transaction, retaining compatible daily snapshots.
@@ -161,7 +169,8 @@ fn replace_with(
     produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<(i64, Scan)>,
 ) -> Result<()> {
     write(db, cancel, |tx| {
-        let (skipped, scan, incomplete) = load(tx, cancel, produce)?;
+        let (skipped, scan, tree) = load(tx, cancel, produce)?;
+        let incomplete = tree.roll_up(tx, cancel, false)?;
         ensure!(
             incomplete.is_empty(),
             "Missing parent directory in the index"
@@ -201,6 +210,17 @@ pub enum Replay {
     Busy,
 }
 
+pub enum NtfsReplay {
+    Complete {
+        changed: Vec<NtfsEntry>,
+        deleted: Vec<i64>,
+        end: Cursor,
+    },
+    Busy,
+}
+
+type Batch<E> = (Vec<E>, Vec<i64>, Cursor);
+
 pub fn reconcile_live(
     db: &mut Connection,
     volume: &str,
@@ -209,22 +229,57 @@ pub fn reconcile_live(
     produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<i64>,
     catch_up: impl FnOnce() -> Result<Replay>,
 ) -> Result<()> {
+    reconcile_with(db, volume, start, cancel, produce, |_| {
+        Ok(match catch_up()? {
+            Replay::Complete {
+                changed,
+                deleted,
+                end,
+            } => Some((changed, deleted, end)),
+            Replay::Busy => None,
+        })
+    })
+}
+
+/// Reconcile against the freshly staged MFT, before rollup or index sorting.
+pub fn reconcile_ntfs(
+    db: &mut Connection,
+    volume: &str,
+    start: Cursor,
+    cancel: &AtomicBool,
+    produce: impl FnOnce(&mut dyn FnMut(NtfsEntry) -> Result<()>) -> Result<i64>,
+    catch_up: impl FnOnce(&Prior<'_>) -> Result<NtfsReplay>,
+) -> Result<()> {
+    reconcile_with(db, volume, start, cancel, produce, |prior| {
+        Ok(match catch_up(prior)? {
+            NtfsReplay::Complete {
+                changed,
+                deleted,
+                end,
+            } => Some((changed, deleted, end)),
+            NtfsReplay::Busy => None,
+        })
+    })
+}
+
+fn reconcile_with<E: Record>(
+    db: &mut Connection,
+    volume: &str,
+    start: Cursor,
+    cancel: &AtomicBool,
+    produce: impl FnOnce(&mut dyn FnMut(E) -> Result<()>) -> Result<i64>,
+    catch_up: impl FnOnce(&Prior<'_>) -> Result<Option<Batch<E>>>,
+) -> Result<()> {
     write(db, cancel, |tx| {
         ensure!(start.next_usn >= 0, "Invalid journal position");
         // Close the interval as soon as the final MFT batch arrives. Rollups
         // and index sorts can take seconds and generate further drive activity.
-        let (skipped, replay, incomplete) = load(tx, cancel, |emit| {
-            let skipped = produce(emit)?;
-            check(cancel)?;
-            Ok((skipped, catch_up()?))
-        })?;
+        let (skipped, (), tree) = load(tx, cancel, |emit| Ok((produce(emit)?, ())))?;
         check(cancel)?;
-        let Replay::Complete {
-            changed,
-            deleted,
-            end,
-        } = replay
-        else {
+        let replay = catch_up(&Prior::staged(tx, &tree))?;
+        check(cancel)?;
+        let incomplete = tree.roll_up(tx, cancel, E::NTFS)?;
+        let Some((changed, deleted, end)) = replay else {
             ensure!(
                 skipped == 0 && incomplete.is_empty(),
                 "Cannot estimate an incomplete NTFS tree"
@@ -263,7 +318,32 @@ pub fn update(
     cursor: Cursor,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    update_with(db, changed, deleted, cursor, cancel)
+}
+
+/// Apply one verified journal batch to a generation-aware Fast index.
+pub fn update_ntfs(
+    db: &mut Connection,
+    changed: &[NtfsEntry],
+    deleted: &[i64],
+    cursor: Cursor,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    update_with(db, changed, deleted, cursor, cancel)
+}
+
+fn update_with<E: Record>(
+    db: &mut Connection,
+    changed: &[E],
+    deleted: &[i64],
+    cursor: Cursor,
+    cancel: &AtomicBool,
+) -> Result<()> {
     write(db, cancel, |tx| {
+        ensure!(
+            table_exists(tx, "ntfs_directories")? == E::NTFS,
+            "A new baseline is required"
+        );
         let before = checkpoint(tx)?.context("Missing NTFS checkpoint")?;
         validate_interval(before, cursor)?;
         let volume: String = tx
@@ -314,12 +394,41 @@ fn validate_interval(start: Cursor, end: Cursor) -> Result<()> {
     Ok(())
 }
 
-fn load<T>(
+trait Record {
+    const NTFS: bool;
+    fn entry(&self) -> &Entry;
+    fn ntfs(&self) -> Option<&NtfsEntry>;
+}
+
+impl Record for Entry {
+    const NTFS: bool = false;
+    fn entry(&self) -> &Entry {
+        self
+    }
+    fn ntfs(&self) -> Option<&NtfsEntry> {
+        None
+    }
+}
+
+impl Record for NtfsEntry {
+    const NTFS: bool = true;
+    fn entry(&self) -> &Entry {
+        &self.entry
+    }
+    fn ntfs(&self) -> Option<&NtfsEntry> {
+        Some(self)
+    }
+}
+
+fn load<E: Record, T>(
     db: &Connection,
     cancel: &AtomicBool,
-    produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<(i64, T)>,
-) -> Result<(i64, T, Vec<i64>)> {
+    produce: impl FnOnce(&mut dyn FnMut(E) -> Result<()>) -> Result<(i64, T)>,
+) -> Result<(i64, T, tree::Tree)> {
     db.execute_batch(REPLACE_NODES)?;
+    if E::NTFS {
+        ntfs::create(db)?;
+    }
     let mut tree = tree::Tree::default();
     let mut insert = prepare_batch(db)?;
     let mut count = 0;
@@ -330,7 +439,7 @@ fn load<T>(
         ensure!(!failed, "Index stream already failed");
         failed = true;
         check(cancel)?;
-        bind(&mut insert, &entry, count * BINDINGS_PER_ROW)?;
+        bind(&mut insert, entry.entry(), count * BINDINGS_PER_ROW)?;
         count += 1;
         if count == BATCH_ROWS {
             insert.raw_execute()?;
@@ -348,8 +457,7 @@ fn load<T>(
     if count != 0 {
         insert.raw_execute()?;
     }
-    let incomplete = tree.roll_up(db, cancel)?;
-    Ok((skipped, metadata, incomplete))
+    Ok((skipped, metadata, tree))
 }
 
 fn put(insert: &mut Statement<'_>, entry: &Entry) -> Result<()> {
@@ -431,7 +539,7 @@ fn now() -> Result<i64> {
 fn version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        matches!(version, 0 | SCHEMA_VERSION),
+        matches!(version, 0..=SCHEMA_VERSION),
         "Unsupported index schema version {version}"
     );
     Ok(version)
@@ -450,7 +558,7 @@ fn write(
     check(cancel)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     check(cancel)?;
-    if version(&tx)? == 0 {
+    if version(&tx)? != SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
 
