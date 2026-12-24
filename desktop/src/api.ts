@@ -16,7 +16,8 @@ export const api = {
   mcpSetup: () => invoke<McpSetup>('mcp_setup'),
   locations: () => invoke<{drives:Drive[]; folders:Location[]; scans:Summary[]; readerError:string|null}>('locations'),
   pick: () => invoke<string|null>('pick_folder'),
-  scan: (volume:string, fast=false, force=false, watch=false) => invoke<Summary>('scan',{volume,fast,force,watch}),
+  scan: (volume:string, fast=false, force=false, watch=false, expectedScan?:number) =>
+    invoke<Summary>('scan',{volume,fast,force,watch,...(expectedScan === undefined ? {} : {expectedScan})}),
   stop: () => invoke<void>('stop'),
   progress: (callback:(progress:Progress)=>void) => listen<Progress>('scan-progress', e=>callback(e.payload)),
   updated: (callback:(scan:Summary)=>void) => listen<Summary>('scan-updated', e=>callback(e.payload)),

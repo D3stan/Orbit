@@ -109,7 +109,7 @@ export async function checkRescanRequests(preview) {
     await dialog.getByText(/including protected folders/).waitFor();
     await approve.click();
     await page.getByRole('alert').filter({ hasText: 'Administrator access cancelled.' }).waitFor();
-    const attempt = { volume: 'O:', fast: true, force: false, watch: false };
+    const attempt = { volume: 'O:', fast: true, force: false, watch: false, expectedScan: target.scanned };
     assert.deepEqual(await scans(), [attempt]);
 
     await page.evaluate(() => { window.fixture.catalog.scans[0].journal = false; });

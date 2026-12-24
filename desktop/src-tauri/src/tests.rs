@@ -107,7 +107,7 @@ fn desktop_commands_on_private_fixture() -> Result<()> {
     );
     assert!(!storage::location()?.exists());
     app.state::<Access>().grant(&volume);
-    let summary = invoke("scan", args).unwrap();
+    let summary = invoke("scan", args.clone()).unwrap();
     assert_eq!(summary["files"], 1);
     assert_eq!(summary["journal"], false);
     let root = invoke("get", json!({"volume":volume,"id":"5"})).unwrap();
@@ -142,6 +142,17 @@ fn desktop_commands_on_private_fixture() -> Result<()> {
     );
     assert!(invoke("get", json!({"volume":volume,"id":5})).is_err());
     assert!(invoke("search", json!({"volume":volume,"query":{"limit":501}})).is_err());
+    let mut requested = args;
+    requested["expectedScan"] = json!(1);
+    assert_eq!(
+        invoke("scan", requested.clone()).unwrap_err(),
+        "The saved scan changed. Ask for a new rescan request."
+    );
+    requested["expectedScan"] = summary["scanned"].clone();
+    requested["force"] = json!(true);
+    assert!(invoke("scan", requested.clone()).is_err());
+    requested["force"] = json!(false);
+    assert_eq!(invoke("scan", requested).unwrap()["files"], 1);
     assert!(invoke("stop", json!({})).is_ok());
     Ok(())
 }

@@ -85,6 +85,20 @@ pub fn scan(
     progress: &mut Progress<'_>,
     session: Option<&mut Client>,
 ) -> Result<Summary> {
+    scan_if_current(volume, fast, force, None, cancel, progress, session)
+}
+
+/// An approved rescan request must still match after any UAC delay and
+/// acquisition of the cross-process writer lock.
+pub fn scan_if_current(
+    volume: &str,
+    fast: bool,
+    force: bool,
+    expected_scan: Option<i64>,
+    cancel: &AtomicBool,
+    progress: &mut Progress<'_>,
+    session: Option<&mut Client>,
+) -> Result<Summary> {
     check(cancel)?;
     // Standard indexes can be shared without elevated-index consent. Refuse
     // inherited administrator privileges before any lock or index is created.
@@ -100,6 +114,17 @@ pub fn scan(
     };
     let (_lock, mut db) = open_for_scan(&volume, fast)?;
     check(cancel)?;
+    if let Some(expected) = expected_scan {
+        let saved = catalog::summary(&db).context("The requested scan is unavailable.")?;
+        ensure!(
+            !saved.estimated
+                && saved.volume == volume
+                && saved.journal == fast
+                && expected > 0
+                && saved.scanned == expected,
+            "The saved scan changed. Ask for a new rescan request."
+        );
+    }
     if fast {
         let reader = session.context("Missing approved reader session")?;
         scan_ntfs(&mut db, &volume, reader, force, cancel, progress)?;

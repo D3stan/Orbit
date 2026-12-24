@@ -134,6 +134,7 @@ pub async fn scan<R: tauri::Runtime>(
     fast: bool,
     force: bool,
     watch: bool,
+    expected_scan: Option<i64>,
 ) -> Reply<Summary> {
     let access = access.inner().clone();
     // Reserve before dispatch so Stop also reaches a queued worker.
@@ -143,6 +144,10 @@ pub async fn scan<R: tauri::Runtime>(
         let volume = storage::normalize(&volume)?;
         access.check(&volume)?;
         ensure!(!watch || fast, "Monitoring requires an NTFS journal.");
+        ensure!(
+            expected_scan.is_none() || (!watch && !force),
+            "Requests permit a single refresh only."
+        );
         let mut session = if fast {
             ensure!(
                 locations::drives()
@@ -176,10 +181,11 @@ pub async fn scan<R: tauri::Runtime>(
         let mut first = true;
         loop {
             ensure!(!guard.cancelled(), "Scan cancelled");
-            let result = orbit_engine::scan(
+            let result = orbit_engine::scan_if_current(
                 &volume,
                 fast,
                 force && first,
+                expected_scan,
                 &guard.cancel,
                 &mut progress,
                 session.as_mut(),

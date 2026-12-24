@@ -79,7 +79,7 @@ export default function RescanRequest({ busy, onClose, onStart }: {
     pending.current = false;
     if (typeof result === 'string') { setReview(undefined); setError(result); }
     else if (!review) setReview(result);
-    else onStart({ volume: result.volume, fast: result.journal, watch: false });
+    else onStart({ volume: result.volume, fast: result.journal, watch: false, expectedScan: result.scanned });
   }
 
   return <Dialog title="Review rescan request" onClose={cancel}>

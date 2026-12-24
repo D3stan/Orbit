@@ -3,7 +3,7 @@ import { api, type Progress, type Summary } from './api';
 import { message } from './presentation';
 
 export type Catalog = Awaited<ReturnType<typeof api.locations>>;
-export type ScanRequest = { volume: string; fast: boolean; watch: boolean };
+export type ScanRequest = { volume: string; fast: boolean; watch: boolean; expectedScan?: number };
 type ActiveScan = ScanRequest & { stopping: boolean; progress?: Progress; updated?: Summary };
 
 export function useCatalog() {
@@ -81,7 +81,7 @@ export function useCatalog() {
     setActive({ ...job });
     setNotice('');
     try {
-      const result = await api.scan(job.volume, job.fast, false, job.watch);
+      const result = await api.scan(job.volume, job.fast, false, job.watch, job.expectedScan);
       if (job.updated?.scanned !== result.scanned) publish(result);
       if (job.fast && !result.journal && !job.stopping) {
         setNotice('Scan saved. The NTFS change journal is unavailable on this drive. Monitoring is off.');
