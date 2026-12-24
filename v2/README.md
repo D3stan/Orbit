@@ -11,9 +11,25 @@ Orbit shows where disk space goes and how folder sizes change over time. This Ru
 
 **Fast mode and monitoring are experimental.** Both require a whole NTFS drive, your explicit approval, Windows administrator consent (UAC) for `orbit-reader.exe`, and a readable USN change journal. The helper can see metadata outside your usual access rights. Approve it only for a drive you’re authorized to inspect. If the journal resets or too many changes accumulate, Orbit may rebuild the index. If the journal is unreadable or you decline elevation, use a standard scan.
 
+Monitoring is off by default. When enabled, Orbit checks for changes once a minute until you stop it or close the desktop. A failed or cancelled refresh leaves the previous committed snapshot available. Activity after the captured journal boundary can appear in the next refresh. The live filesystem is never frozen.
+
+### Command line
+
+The CLI performs standard scans only. It writes JSON to standard output and diagnostic messages to standard error. Use an absolute local folder or a drive such as `D:`. Press Ctrl+C to cancel a scan.
+
+```powershell
+.\orbit-cli.exe scan 'C:\Projects'
+.\orbit-cli.exe volumes
+.\orbit-cli.exe browse 'C:\Projects' --limit 50
+.\orbit-cli.exe find 'C:\Projects' cache --folders-only
+.\orbit-cli.exe growth 'C:\Projects' --days 7
+```
+
 ## History and privacy
 
-Successful scans and updates save one folder-size snapshot per **UTC day**. Later updates refresh that day’s snapshot. Scan the same root on different UTC days to compare growth. Days without updates have no snapshot, and moving or renaming a folder can appear as a removal and an addition.
+Successful scans and updates save one folder-size snapshot per **UTC day** for up to 35 days. History includes the scan root and folders of at least 1 MiB. Later updates refresh that day’s snapshot. Scan the same root on different UTC days to compare growth. Days without updates have no snapshot, and moving or renaming a folder can appear as a removal and an addition.
+
+Standard scans skip junction targets and count one path per known NTFS file ID. Named streams, inaccessible files and filesystem overhead can cause differences from Windows disk usage. Parent sizes already include descendants. Map areas use logical bytes. IDs are decimal strings to preserve their precision.
 
 Orbit stores names, paths, sizes and timestamps locally in one SQLite database per scanned root under `%LOCALAPPDATA%\Orbit\v2\Indexes`. File contents are excluded. Keep this directory private. To change it, set `ORBIT_V2_INDEX_DIR` to an absolute directory before starting each v2 program, including the MCP server. Use a dedicated directory separate from v1.
 
@@ -27,6 +43,8 @@ Orbit stores names, paths, sizes and timestamps locally in one SQLite database p
 
 The server provides read-only access to indexed metadata. Names and paths can reveal sensitive information, and your client may send results to a model provider. Share only roots you have permission to disclose. To narrow access, scan and share a specific folder instead of its entire drive.
 
+Sharing a standard index does **not** authorize access to a subsequent fast scan. Journal-backed indexes require the additional `--include-elevated` flag. `--share-all` covers current and future roots, so prefer individual `--share` arguments. The packaged `opencode.mcp.example.json` starts with no shares. To use it, adjust the executable path and add the chosen arguments as separate strings to its `command` array. No client registration is performed by Orbit.
+
 ## Build from source
 
 On Windows with Rust (MSVC), Visual Studio C++ Build Tools, the Windows SDK and Node.js with npm installed, run this in PowerShell from the repository root:
@@ -35,4 +53,4 @@ On Windows with Rust (MSVC), Visual Studio C++ Build Tools, the Windows SDK and 
 .\v2\scripts\Publish.ps1 -Zip
 ```
 
-The script packages the executables in `dist/Orbit-v2` and creates a ZIP. For implementation details, see the [integration contracts](CONTRACTS.md) and [scan engine](crates/orbit-engine/src/lib.rs).
+The script packages the executables in `dist/Orbit-v2` and creates `dist/Orbit-v2.zip`. In a source checkout, see [integration contracts](CONTRACTS.md), [scan engine](crates/orbit-engine/src/lib.rs), and [desktop preview tests](scripts/preview/README.md).
