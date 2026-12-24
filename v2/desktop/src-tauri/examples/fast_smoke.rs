@@ -19,6 +19,7 @@ fn main() -> Result<()> {
         args.next(),
         args.next(),
     ) {
+        (Some("--verify-reader"), None, None) => pairing::verify_reader().map(drop),
         (Some("--test-c-drive"), None, None) => {
             let sandbox = tempfile::Builder::new()
                 .prefix("orbit-fast-test-")
