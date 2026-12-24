@@ -13,6 +13,10 @@ pub(super) fn create(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE ntfs_directories(id INTEGER PRIMARY KEY, sequence INTEGER NOT NULL)",
     )?;
+    if !crate::history_has_sequence(db)? {
+        // Retain compatible older snapshots, whose identity is just ID + path.
+        db.execute_batch("ALTER TABLE history ADD COLUMN sequence INTEGER")?;
+    }
     Ok(())
 }
 

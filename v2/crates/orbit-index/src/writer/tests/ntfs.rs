@@ -77,7 +77,10 @@ fn legacy_checkpoint_requires_a_baseline_and_standard_discards_sequences() -> Re
     assert!(Prior::saved(&db).is_err());
     assert!(update_ntfs(&mut db, &[], &[], NEXT, &RUN).is_err());
     assert_eq!(checkpoint(&db)?, Some(CURSOR));
+    db.execute("UPDATE history SET day=day-1", [])?;
     reconcile_ntfs(&mut db, "Z:", CURSOR, &RUN, baseline, complete)?;
+    let comparison = catalog::growth(&db, 1, 10)?;
+    assert!(comparison.baseline_day > 0 && comparison.changes.is_empty());
     assert!(update(&mut db, &[], &[], NEXT, &RUN).is_err());
     assert_eq!(ntfs_checkpoint(&db)?, Some(CURSOR));
     replace_standard(&mut db, "Z:", &RUN, |emit| {
@@ -87,6 +90,46 @@ fn legacy_checkpoint_requires_a_baseline_and_standard_discards_sequences() -> Re
     assert!(!table_exists(&db, "ntfs_directories")?);
     assert_eq!(ntfs_checkpoint(&db)?, None);
     assert!(!catalog::summary(&db)?.journal);
+    assert_eq!(
+        db.query_row("SELECT count(sequence) FROM history", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn same_path_replacement_appears_as_removal_and_addition() -> Result<()> {
+    let mut db = indexed()?;
+    db.execute("UPDATE history SET day=day-1", [])?;
+    update_ntfs(&mut db, &[], &[], CURSOR, &RUN)?;
+    // Repath untouched descendants twice. Their identities must survive both
+    // the recursive refresh and a same-day replacement of their ancestor.
+    for name in ["moved", "A"] {
+        update_ntfs(
+            &mut db,
+            &[named(dir(10, ROOT, name), 7, 3)],
+            &[],
+            NEXT,
+            &RUN,
+        )?;
+    }
+    assert!(catalog::growth(&db, 1, 10)?.changes.is_empty());
+    update_ntfs(
+        &mut db,
+        &[
+            named(dir(10, ROOT, "A"), 8, 3),
+            named(dir(12, 10, "nested"), 4, 8),
+        ],
+        &[],
+        NEXT,
+        &RUN,
+    )?;
+    let changes = catalog::growth(&db, 1, 10)?.changes;
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|change| change.path == r"Z:\A"));
+    assert!(changes.iter().any(|c| c.previous == MIB && c.current == 0));
+    assert!(changes.iter().any(|c| c.previous == 0 && c.current == MIB));
     Ok(())
 }
 
