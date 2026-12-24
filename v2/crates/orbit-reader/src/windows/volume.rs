@@ -1,4 +1,5 @@
 use super::success;
+use crate::diagnostic;
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
 
@@ -67,7 +68,16 @@ pub(crate) fn volume_guid(letter: u8) -> Result<VolumeGuid> {
             name.as_mut_ptr(),
             name.len() as u32,
         ))
-        .context("Cannot identify the selected volume")?;
+        .map_err(|error| {
+            // Keep the Win32 source for the worker's fixed status frame. The
+            // desktop also needs the code in the outer display message.
+            let error = anyhow::Error::new(error);
+            let code = diagnostic::code(&error);
+            error.context(diagnostic::message(
+                "Cannot identify the selected volume",
+                code,
+            ))
+        })?;
     }
     let name = name
         .strip_suffix(&[0])

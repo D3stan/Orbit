@@ -2,6 +2,7 @@ use super::*;
 use crate::{Client, JournalUnavailable, protocol::MAX_IDS, windows::test_pair};
 use std::thread;
 
+mod recovery;
 mod volume;
 
 const DRIVE: &str = "Q:";
@@ -154,7 +155,8 @@ fn metadata_round_trips_in_bounded_batches_on_one_connection() -> Result<()> {
 #[test]
 fn journal_failures_allow_same_session_fallback() -> Result<()> {
     let mut metadata = mock();
-    metadata.capture = |_, _| bail!("private diagnostic");
+    metadata.capture =
+        |_, _| Err(anyhow::Error::new(JournalUnavailable).context("private diagnostic"));
     metadata.changed = |_, _, _, _| Ok(vec![0; MAX_IDS + 1]);
     let (mut client, worker) = session(metadata)?;
     let cancel = AtomicBool::new(false);
@@ -163,6 +165,10 @@ fn journal_failures_allow_same_session_fallback() -> Result<()> {
     assert!(!error.to_string().contains("private diagnostic"));
     let error = client.changed(CURSOR, CURSOR, &cancel).unwrap_err();
     assert!(error.is::<JournalUnavailable>());
+    assert_eq!(
+        error.downcast_ref::<JournalChurn>(),
+        Some(&JournalChurn::TooManyChanges)
+    );
     let invalid = Cursor {
         next_usn: -1,
         ..CURSOR
@@ -205,11 +211,14 @@ fn invalid_requests_never_reach_a_metadata_provider() -> Result<()> {
         Packet::End,
         Packet::Hello(b'Q'),
         Packet::Ids(vec![]),
-        Packet::Failure,
+        Packet::Failure(Stage::Read, 0),
+        Packet::JournalChurn(JournalChurn::Trimmed),
+        Packet::TreeChanged,
+        Packet::JournalUnavailable(0),
     ] {
         assert!(dispatch(&mut mock(), &mut serial, command, &cancel, &mut sink).is_err());
     }
-    assert_eq!(packets, [Packet::JournalUnavailable]);
+    assert_eq!(packets, [Packet::JournalUnavailable(0)]);
     Ok(())
 }
 

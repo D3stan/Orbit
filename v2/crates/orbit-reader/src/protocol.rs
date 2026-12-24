@@ -1,10 +1,11 @@
 //! Private, little-endian protocol. Frames are length-prefixed; the length includes
 //! the opcode and excludes the prefix. Neither paths nor raw disk buffers are requests.
 
+use crate::JournalChurn;
 use anyhow::{Context, Result, bail, ensure};
 use orbit_core::{Cursor, Entry};
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const MAX_ID: i64 = 0x0000_ffff_ffff_ffff;
 const MAX_JOURNAL: i64 = 256 * 1024 * 1024;
 pub(crate) const MAX_IDS: usize = 100_000;
@@ -60,6 +61,20 @@ fn check_entry(entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+// The elevated side can report only a known stage and a numeric Win32 code
+// (zero if absent). Never serialize provider errors, paths or record details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Stage {
+    VerifyVolume = 1,
+    OpenVolume = 2,
+    Capture = 3,
+    Changed = 4,
+    Read = 5,
+    ReadMany = 6,
+    ValidateEntries = 7,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Packet {
     Hello(u8),
@@ -71,8 +86,10 @@ pub(crate) enum Packet {
     Ids(Vec<i64>),
     Entries(Vec<Entry>),
     End,
-    JournalUnavailable,
-    Failure,
+    JournalUnavailable(u32),
+    Failure(Stage, u32),
+    TreeChanged,
+    JournalChurn(JournalChurn),
 }
 
 impl Packet {
@@ -123,8 +140,20 @@ impl Packet {
                 }
             }
             Self::End => out.push(9),
-            Self::JournalUnavailable => out.push(10),
-            Self::Failure => out.push(11),
+            Self::JournalUnavailable(code) => {
+                out.push(10);
+                out.extend(code.to_le_bytes());
+            }
+            Self::Failure(stage, code) => {
+                out.extend([11, *stage as u8]);
+                out.extend(code.to_le_bytes());
+            }
+            Self::TreeChanged => out.push(12),
+            Self::JournalChurn(reason) => out.push(match reason {
+                JournalChurn::Trimmed => 13,
+                JournalChurn::TooManyChanges => 14,
+                JournalChurn::DirectoryReused => 15,
+            }),
         }
         let len = out.len() - 4;
         ensure!(len <= MAX_PAYLOAD, "Oversized reader packet");
@@ -202,7 +231,9 @@ impl Packet {
                         size,
                         allocated,
                         modified_utc,
-                        name: str::from_utf8(name)?.to_owned(),
+                        name: str::from_utf8(name)
+                            .context("Invalid NTFS name encoding")?
+                            .to_owned(),
                         is_directory: flags & 1 != 0,
                         reparse: flags & 2 != 0,
                     };
@@ -212,8 +243,24 @@ impl Packet {
                 Self::Entries(entries)
             }
             9 => Self::End,
-            10 => Self::JournalUnavailable,
-            11 => Self::Failure,
+            10 => Self::JournalUnavailable(u32::from_le_bytes(take(&mut data)?)),
+            11 => {
+                let stage = match take(&mut data)? {
+                    [1] => Stage::VerifyVolume,
+                    [2] => Stage::OpenVolume,
+                    [3] => Stage::Capture,
+                    [4] => Stage::Changed,
+                    [5] => Stage::Read,
+                    [6] => Stage::ReadMany,
+                    [7] => Stage::ValidateEntries,
+                    _ => bail!("Unknown NTFS reader failure stage"),
+                };
+                Self::Failure(stage, u32::from_le_bytes(take(&mut data)?))
+            }
+            12 => Self::TreeChanged,
+            13 => Self::JournalChurn(JournalChurn::Trimmed),
+            14 => Self::JournalChurn(JournalChurn::TooManyChanges),
+            15 => Self::JournalChurn(JournalChurn::DirectoryReused),
             _ => bail!("Unknown NTFS reader message"),
         };
         ensure!(data.is_empty(), "Unexpected data in NTFS reader packet");
@@ -344,8 +391,19 @@ mod tests {
             Packet::Ids(vec![]),
             Packet::Entries(vec![sample(), sample()]),
             Packet::End,
-            Packet::JournalUnavailable,
-            Packet::Failure,
+            Packet::JournalUnavailable(0),
+            Packet::JournalUnavailable(1179),
+            Packet::Failure(Stage::VerifyVolume, 0),
+            Packet::Failure(Stage::OpenVolume, 5),
+            Packet::Failure(Stage::Capture, u32::MAX),
+            Packet::Failure(Stage::Changed, 123),
+            Packet::Failure(Stage::Read, 1),
+            Packet::Failure(Stage::ReadMany, 2),
+            Packet::Failure(Stage::ValidateEntries, 0),
+            Packet::TreeChanged,
+            Packet::JournalChurn(JournalChurn::Trimmed),
+            Packet::JournalChurn(JournalChurn::TooManyChanges),
+            Packet::JournalChurn(JournalChurn::DirectoryReused),
         ] {
             let frame = packet.encode().unwrap();
             assert_eq!(receive(&frame).unwrap(), packet);
@@ -402,6 +460,16 @@ mod tests {
             &[8, 0],
             &[6, 0],
             &[9, 0],
+            &[10],
+            &[10, 0, 0, 0, 0, 0],
+            &[11],
+            &[11, 0, 0, 0, 0, 0],
+            &[11, 255, 0, 0, 0, 0],
+            &[11, 1, 0, 0, 0, 0, 0],
+            &[12, 0],
+            &[13, 0],
+            &[14, 0],
+            &[15, 0],
             &[255],
         ] {
             assert!(Packet::decode(packet).is_err());

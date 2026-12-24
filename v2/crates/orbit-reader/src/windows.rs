@@ -1,7 +1,7 @@
 //! Windows-only transport. The unelevated process owns the only pipe instance.
 
-use crate::{check_cancel, protocol::Packet};
-use anyhow::{Result, anyhow, bail, ensure};
+use crate::{check_cancel, diagnostic, protocol::Packet};
+use anyhow::{Result, bail, ensure};
 use std::{
     ffi::OsStr,
     io,
@@ -46,6 +46,8 @@ use windows_sys::Win32::{
 
 mod launch;
 mod volume;
+#[cfg(test)]
+pub(crate) use launch::handshake;
 pub(crate) use launch::launch;
 pub(crate) use volume::{VolumeGuid, volume_guid};
 
@@ -255,7 +257,12 @@ impl Pipe {
 
     fn accept(&self, process: HANDLE, cancel: &AtomicBool, deadline: Instant) -> Result<()> {
         let pid = unsafe { GetProcessId(process) };
-        ensure!(pid != 0, "Could not identify reader process");
+        if pid == 0 {
+            let error = io::Error::last_os_error();
+            return Err(diagnostic::io(
+                "Could not identify the elevated reader process",
+            )(error));
+        }
         self.io(cancel, deadline, Some(process), |handle, op| unsafe {
             ConnectNamedPipe(handle, op)
         })?;
@@ -322,10 +329,13 @@ impl Pipe {
                     WAIT_OBJECT_0 => break,
                     WAIT_TIMEOUT => {
                         if let Some(process) = process {
-                            ensure!(
-                                unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT,
-                                "The reader exited before connecting. Approve elevation with the same Windows account."
-                            );
+                            match unsafe { WaitForSingleObject(process, 0) } {
+                                WAIT_TIMEOUT => {}
+                                WAIT_OBJECT_0 => bail!(
+                                    "The reader exited before connecting. Approve elevation with the same Windows account."
+                                ),
+                                _ => return Err(io::Error::last_os_error().into()),
+                            }
                         }
                     }
                     _ => return Err(io::Error::last_os_error().into()),
@@ -341,19 +351,41 @@ impl Pipe {
     }
 
     pub(crate) fn send(&self, packet: &Packet, cancel: &AtomicBool) -> Result<()> {
-        let bytes = packet.encode()?;
-        let deadline = Instant::now() + IO_TIMEOUT;
-        let mut rest = bytes.as_slice();
+        self.send_before(packet, cancel, Instant::now() + IO_TIMEOUT)
+    }
+
+    fn send_before(&self, packet: &Packet, cancel: &AtomicBool, deadline: Instant) -> Result<()> {
+        let bytes = packet.encode().inspect_err(|_| {
+            // Encoding has not written any part of a frame yet. Once a write
+            // has started no further error frame is safe on this connection.
+            if !self.server && matches!(packet, Packet::Entries(_)) {
+                let status = Packet::Failure(crate::protocol::Stage::ValidateEntries, 0);
+                if let Ok(bytes) = status.encode() {
+                    let _ = self.write_frame(&bytes, cancel, deadline);
+                }
+            }
+        })?;
+        self.write_frame(&bytes, cancel, deadline)
+    }
+
+    fn write_frame(&self, mut rest: &[u8], cancel: &AtomicBool, deadline: Instant) -> Result<()> {
         while !rest.is_empty() {
             let n = self
                 .io(cancel, deadline, None, |h, op| unsafe {
                     WriteFile(h, rest.as_ptr(), rest.len() as u32, null_mut(), op)
                 })
-                .map_err(|error| anyhow!("Sending NTFS reader packet: {error}"))?;
+                .map_err(diagnostic::transport("Sending NTFS reader packet"))?;
             ensure!(n != 0 && n <= rest.len(), "Incomplete NTFS reader write");
             rest = &rest[n..];
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_truncated(&self, packet: &Packet, cancel: &AtomicBool) -> Result<()> {
+        let mut frame = packet.encode()?;
+        frame.pop();
+        self.write_frame(&frame, cancel, Instant::now() + IO_TIMEOUT)
     }
 
     pub(crate) fn response(&self, cancel: &AtomicBool) -> Result<Packet> {
@@ -367,7 +399,7 @@ impl Pipe {
                     .io(cancel, deadline, None, |h, op| unsafe {
                         ReadFile(h, rest.as_mut_ptr(), rest.len() as u32, null_mut(), op)
                     })
-                    .map_err(|error| anyhow!("Receiving NTFS reader packet: {error}"))?;
+                    .map_err(diagnostic::transport("Receiving NTFS reader packet"))?;
                 ensure!(n != 0 && n <= rest.len(), "Incomplete NTFS reader read");
                 rest = &mut rest[n..];
             }

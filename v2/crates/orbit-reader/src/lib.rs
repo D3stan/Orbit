@@ -5,6 +5,8 @@ use anyhow::{Result, bail, ensure};
 use orbit_core::{Cursor, Entry};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(windows)]
+mod diagnostic;
 #[cfg(any(windows, test))]
 mod protocol;
 #[cfg(windows)]
@@ -33,6 +35,46 @@ impl std::fmt::Display for JournalUnavailable {
 }
 
 impl std::error::Error for JournalUnavailable {}
+
+/// A complete change-journal response that permits starting a fresh baseline.
+/// Client errors carrying this reason also carry `JournalUnavailable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalChurn {
+    Trimmed,
+    TooManyChanges,
+    DirectoryReused,
+}
+
+impl std::fmt::Display for JournalChurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Trimmed => {
+                "The NTFS USN journal no longer contains all changes needed for this scan."
+            }
+            Self::TooManyChanges => {
+                "The NTFS USN journal contains too many changes to replay in one scan."
+            }
+            Self::DirectoryReused => "NTFS reused a directory record during the journal interval.",
+        })
+    }
+}
+
+impl std::error::Error for JournalChurn {}
+
+/// The directory tree changed during a read. Discard all entries from this
+/// attempt. The coordinator can retry a full scan on the verified connection.
+#[derive(Debug)]
+pub struct TreeChanged;
+
+impl std::fmt::Display for TreeChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The NTFS directory tree changed during the scan. Retry when disk activity slows.",
+        )
+    }
+}
+
+impl std::error::Error for TreeChanged {}
 
 /// The caller owns one session per drive, with at most one operation in flight.
 pub struct Client {
@@ -73,7 +115,10 @@ impl SelectedVolume {
     pub fn start(self, verified: std::fs::File, cancel: &AtomicBool) -> Result<Client> {
         check_cancel(cancel)?;
         let Self { drive, guid } = self;
-        let pipe = windows::launch(&drive, &guid, verified.try_clone()?, cancel)?;
+        let lock = verified
+            .try_clone()
+            .map_err(diagnostic::io("Cannot retain the verified NTFS reader"))?;
+        let pipe = windows::launch(&drive, &guid, lock, cancel)?;
         let client = Client {
             drive,
             pipe: Some(pipe),
@@ -107,47 +152,61 @@ impl Client {
 
     // Take ownership until the *whole* response has been consumed. An emitter
     // error, panic, timeout or protocol failure must drop the connection. Only a
-    // complete journal failure response permits fallback on the same session.
+    // complete, verified journal or tree change reply permits a retry. Never
+    // infer this from a callback error, even if it has the same Rust type.
     fn request<T>(
         &mut self,
         command: Packet,
         cancel: &AtomicBool,
-        consume: impl FnOnce(&dyn Fn() -> Result<Packet>, Packet) -> Result<T>,
+        mut consume: impl FnMut(Packet) -> Result<Option<T>>,
     ) -> Result<T> {
         let Some(pipe) = self.pipe.take() else {
             bail!("NTFS reader session closed")
         };
         self.verify(cancel)?;
         pipe.send(&command, cancel)?;
-        let receive = || {
+        loop {
             let packet = pipe.response(cancel)?;
             self.verify(cancel)?;
-            Ok(packet)
-        };
-        let response = receive()?;
-        if response == Packet::JournalUnavailable
-            && matches!(command, Packet::Capture | Packet::Changed(..))
-        {
-            self.pipe = Some(pipe);
-            return Err(JournalUnavailable.into());
+            match packet {
+                Packet::Failure(stage, code) => return Err(diagnostic::failure(stage, code)),
+                Packet::JournalChurn(reason) if matches!(command, Packet::Changed(..)) => {
+                    self.pipe = Some(pipe);
+                    return Err(anyhow::Error::new(JournalUnavailable).context(reason));
+                }
+                Packet::JournalUnavailable(code)
+                    if matches!(command, Packet::Capture | Packet::Changed(..))
+                        && diagnostic::journal_code(code) =>
+                {
+                    self.pipe = Some(pipe);
+                    return Err(diagnostic::journal(
+                        code,
+                        matches!(command, Packet::Capture),
+                    ));
+                }
+                Packet::TreeChanged if matches!(command, Packet::Read | Packet::ReadMany(_)) => {
+                    self.pipe = Some(pipe);
+                    return Err(TreeChanged.into());
+                }
+                response => {
+                    if let Some(result) = consume(response)? {
+                        check_cancel(cancel)?;
+                        self.pipe = Some(pipe);
+                        return Ok(result);
+                    }
+                }
+            }
         }
-        if response == Packet::Failure {
-            bail!("The elevated reader could not read NTFS metadata");
-        }
-        let result = consume(&receive, response)?;
-        check_cancel(cancel)?;
-        self.pipe = Some(pipe);
-        Ok(result)
     }
 
     /// Cancelling while waiting for a checkpoint closes this session.
     pub fn capture_cancellable(&mut self, cancel: &AtomicBool) -> Result<Cursor> {
-        self.request(Packet::Capture, cancel, |_, response| {
+        self.request(Packet::Capture, cancel, |response| {
             let Packet::Checkpoint(cursor) = response else {
                 bail!("Expected NTFS checkpoint")
             };
             ensure!(cursor.next_usn >= 0, "Invalid NTFS checkpoint");
-            Ok(cursor)
+            Ok(Some(cursor))
         })
     }
 
@@ -156,11 +215,11 @@ impl Client {
             protocol::valid_interval(from, to),
             "Invalid or oversized NTFS journal interval"
         );
-        self.request(Packet::Changed(from, to), cancel, |_, response| {
+        self.request(Packet::Changed(from, to), cancel, |response| {
             let Packet::Ids(ids) = response else {
                 bail!("Expected NTFS record numbers")
             };
-            Ok(ids)
+            Ok(Some(ids))
         })
     }
 
@@ -190,23 +249,16 @@ impl Client {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(Entry) -> Result<()>,
     ) -> Result<()> {
-        self.request(command, cancel, |receive, mut response| {
-            loop {
-                match response {
-                    Packet::End => return Ok(()),
-                    Packet::Entries(entries) => {
-                        for entry in entries {
-                            check_cancel(cancel)?;
-                            emit(entry)?;
-                        }
-                    }
-                    Packet::Failure => {
-                        bail!("The elevated reader could not finish reading NTFS metadata")
-                    }
-                    _ => bail!("Unexpected NTFS reader response"),
+        self.request(command, cancel, |response| match response {
+            Packet::End => Ok(Some(())),
+            Packet::Entries(entries) => {
+                for entry in entries {
+                    check_cancel(cancel)?;
+                    emit(entry)?;
                 }
-                response = receive()?;
+                Ok(None)
             }
+            _ => bail!("Unexpected NTFS reader response"),
         })
     }
 }
