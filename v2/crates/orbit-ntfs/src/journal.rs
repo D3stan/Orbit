@@ -21,6 +21,12 @@ mod tests;
 
 const MAX_INTERVAL: i64 = 256 * 1024 * 1024;
 const MAX_IDS: usize = 100_000;
+const READ_BUFFER_SIZE: usize = 256 * 1024;
+
+// FSCTL_READ_USN_JOURNAL uses METHOD_NEITHER: the driver sees our actual
+// addresses. A Rust byte array alone has no DWORD or USN alignment guarantee.
+#[repr(C, align(8))]
+struct ReadInput([u8; size_of::<READ_USN_JOURNAL_DATA_V1>()]);
 
 /// Capture the next USN and its volume and journal identities without creating a journal.
 pub fn capture(drive: &str) -> Result<Cursor> {
@@ -121,7 +127,8 @@ fn collect(
     }
 
     // READ_USN_JOURNAL_DATA_V0/V1: all reasons, including open files, no wait for new data.
-    let mut request = [0; size_of::<READ_USN_JOURNAL_DATA_V1>()];
+    let mut input = ReadInput([0; size_of::<READ_USN_JOURNAL_DATA_V1>()]);
+    let request = &mut input.0;
     request[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     request[32..40].copy_from_slice(&from.journal_id.to_le_bytes());
     let request = if let Some((min, max)) = state.versions {
@@ -133,18 +140,26 @@ fn collect(
     };
 
     let mut ids = HashMap::new();
-    let mut buffer = vec![0; 256 * 1024];
+    let mut storage = vec![0; READ_BUFFER_SIZE + 7];
+    let offset = storage.as_ptr().align_offset(8);
+    let buffer = &mut storage[offset..offset + READ_BUFFER_SIZE];
     let mut start = from.next_usn;
     while start < to.next_usn {
         check_cancel(cancel)?;
         request[..8].copy_from_slice(&start.to_le_bytes());
-        let page = volume.control(FSCTL_READ_USN_JOURNAL, request, &mut buffer)?;
+        let page = volume.control(FSCTL_READ_USN_JOURNAL, request, buffer)?;
         check_cancel(cancel)?;
         start = state.parse_page(page, start, to.next_usn, &mut ids, cancel)?;
     }
 
     // StartUsn == 0 means “first available”. A concurrent trim can silently skip records.
-    query(volume, cancel)?.validate(from, to)?;
+    // Also verify the furthest USN we observed. A read can run past `to`
+    // during concurrent writes, but the journal cannot then move backwards.
+    let observed = Cursor {
+        next_usn: state.current.next_usn.max(start),
+        ..to
+    };
+    query(volume, cancel)?.validate(from, observed)?;
     let mut slots: Vec<_> = ids.into_keys().collect();
     slots.sort_unstable();
     check_cancel(cancel)?;

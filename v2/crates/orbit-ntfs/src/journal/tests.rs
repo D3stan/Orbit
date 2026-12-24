@@ -90,7 +90,7 @@ fn rejects_incomplete_invalid_and_unsupported_states() {
     for (first, lowest) in [(-1, 0), (0, -1), (501, 0), (0, 501)] {
         assert!(State::parse(&state_data(first, lowest, 2, 4), SERIAL).is_err());
     }
-    for (min, max) in [(1, 3), (3, 2), (2, 5)] {
+    for (min, max) in [(1, 3), (3, 2), (2, 5), (4, 4)] {
         assert!(State::parse(&state_data(0, 0, min, max), SERIAL).is_err());
     }
 }
@@ -200,6 +200,7 @@ fn reject(page: Vec<u8>) {
 fn rejects_truncated_stalled_or_unordered_pages() {
     let record = |usn| named(2, usn, 7, 0x200, "ab");
     reject(vec![0; 7]);
+    reject(page(100, &[]));
     reject(page(200, &[]));
     reject(page(100, &[record(100)]));
     reject(page(99, &[record(100)]));
@@ -208,6 +209,8 @@ fn rejects_truncated_stalled_or_unordered_pages() {
     reject(page(500, &[record(500)]));
     reject(page(500, &[record(100), record(100)]));
     reject(page(500, &[record(200), record(100)]));
+    // A late write must not hide an out-of-order change inside the interval.
+    reject(page(700, &[record(100), record(500), record(300)]));
     for length in [-8_i32, 0, 56, 62, 72, i32::MAX] {
         let mut bad = named(2, 100, 7, 0x200, "a");
         bad[..4].copy_from_slice(&length.to_le_bytes());
@@ -357,6 +360,13 @@ impl Device for Script<'_> {
             .expect("unexpected journal request");
         assert_eq!(code, expected);
         if code == FSCTL_READ_USN_JOURNAL {
+            assert!(
+                input
+                    .as_ptr()
+                    .cast::<READ_USN_JOURNAL_DATA_V1>()
+                    .is_aligned()
+            );
+            assert!(output.as_ptr().cast::<i64>().is_aligned());
             assert_eq!(output.len(), 256 * 1024);
             self.reads.push(input.to_vec());
             if let Some(cancel) = self.cancel_on_read {
@@ -376,12 +386,14 @@ impl Device for Script<'_> {
 #[test]
 fn sends_nonblocking_legacy_and_versioned_reads_and_follows_continuation() {
     let state = state_data(0, 0, 2, 4);
-    for len in [56, 80] {
+    let mut after = state;
+    after[16..24].copy_from_slice(&600_i64.to_le_bytes());
+    for len in [56, 60, 64, 80] {
         let mut volume = Script::default();
         volume.query(SERIAL, &state[..len]);
         volume.page(256, 100, 42);
         volume.page(600, 256, 7);
-        volume.query(SERIAL, &state[..len]);
+        volume.query(SERIAL, &after[..len]);
         let ids = collect(&mut volume, cursor(100), cursor(500), &RUNNING).unwrap();
         assert_eq!(ids, [7, 42]);
         assert!(volume.responses.is_empty());
@@ -392,10 +404,78 @@ fn sends_nonblocking_legacy_and_versioned_reads_and_follows_continuation() {
             assert_eq!(&request[8..12], &[0xff; 4]);
             assert_eq!(&request[12..32], &[0; 20]);
             assert_eq!(&request[32..40], &JOURNAL_ID.to_le_bytes());
-            if len == 80 {
+            if len > 56 {
                 assert_eq!(&request[40..], &[2, 0, 4, 0, 0, 0, 0, 0]);
             }
         }
+    }
+}
+
+#[test]
+fn handles_range_tracking_with_a_v3_close_after_v4_extents() {
+    let mut state = state_data(0, 0, 3, 4);
+    state[60] = 1; // FLAG_USN_TRACK_MODIFIED_RANGES_ENABLE
+    let mut volume = Script::default();
+    volume.query(SERIAL, &state);
+    let close = named(3, 208, 0xffff_1000_0000_0001, 0x8000_0001, "file");
+    let later = named(3, 296, 99, 1, "other");
+    volume.responses.push_back((
+        FSCTL_READ_USN_JOURNAL,
+        page(384, &[extents(128), close, later]),
+    ));
+    volume.query(SERIAL, &state);
+    let ids = collect(&mut volume, cursor(128), cursor(296), &RUNNING).unwrap();
+    assert_eq!(ids, [0x1000_0000_0001]);
+    assert_eq!(&volume.reads[0][40..44], &[3, 0, 4, 0]);
+    assert!(volume.responses.is_empty());
+}
+
+#[test]
+fn follows_continuation_only_across_provable_page_padding() {
+    let boundary = 1_i64 << 36;
+    let end = boundary + 72;
+    let mut data = state_data(0, 0, 2, 4);
+    data[16..24].copy_from_slice(&end.to_le_bytes());
+    let mut volume = Script::default();
+    volume.query(SERIAL, &data);
+    volume
+        .responses
+        .push_back((FSCTL_READ_USN_JOURNAL, page(boundary, &[])));
+    volume.page(end, boundary, 42);
+    volume.query(SERIAL, &data);
+    let ids = collect(&mut volume, cursor(boundary - 56), cursor(end), &RUNNING).unwrap();
+    assert_eq!(ids, [42]);
+    assert_eq!(&volume.reads[1][..8], &boundary.to_le_bytes());
+    assert!(volume.responses.is_empty());
+
+    // No progress, an unaligned cursor, stopping mid-page or enough room for
+    // even one V2 record cannot be accounted for by short page-end padding.
+    for (start, next) in [(0, 0), (7, 0), (48, 8), (64, 0), (4096, 0)] {
+        assert!(
+            state()
+                .parse_page(
+                    &page(boundary - next, &[]),
+                    boundary - start,
+                    end,
+                    &mut HashMap::new(),
+                    &RUNNING,
+                )
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn rejects_a_continuation_or_previous_query_beyond_the_final_journal_end() {
+    for (initial, continuation) in [(500_i64, 600), (600, 500)] {
+        let mut data = state_data(0, 0, 2, 4);
+        data[16..24].copy_from_slice(&initial.to_le_bytes());
+        let mut volume = Script::default();
+        volume.query(SERIAL, &data);
+        volume.page(continuation, 100, 42);
+        volume.query(SERIAL, &state_data(0, 0, 2, 4));
+        assert!(collect(&mut volume, cursor(100), cursor(500), &RUNNING).is_err());
+        assert!(volume.responses.is_empty());
     }
 }
 
@@ -448,6 +528,23 @@ fn detects_truncated_volume_and_cancellation_during_io() {
     volume.page(256, 100, 42);
     let err = collect(&mut volume, cursor(100), cursor(500), &cancel).unwrap_err();
     assert!(err.to_string().contains("cancelled"));
+    assert!(volume.responses.is_empty());
+}
+
+#[test]
+fn failed_journal_query_aborts_capture_and_discards_completed_reads() {
+    let mut volume = Script::default();
+    volume.query(SERIAL, &[]);
+    assert!(query(&mut volume, &RUNNING).is_err());
+    assert!(volume.responses.is_empty());
+    assert!(volume.reads.is_empty());
+
+    volume.query(SERIAL, &state_data(0, 0, 2, 4));
+    volume.page(500, 100, 42);
+    volume.query(SERIAL, &[]);
+    let err = collect(&mut volume, cursor(100), cursor(500), &RUNNING).unwrap_err();
+    assert_eq!(err.to_string(), "Simulated journal I/O failure");
+    assert_eq!(volume.reads.len(), 1);
     assert!(volume.responses.is_empty());
 }
 

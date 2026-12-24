@@ -1,12 +1,21 @@
 use std::collections::HashMap;
+use std::mem::offset_of;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
 use orbit_core::Cursor;
+use windows_sys::Win32::System::Ioctl::{
+    USN_PAGE_SIZE, USN_RECORD_V2, USN_RECORD_V3, USN_RECORD_V4,
+};
 
 use super::{MAX_IDS, check_cancel};
 
 const SLOT_MASK: i64 = 0x0000_ffff_ffff_ffff;
+// The SDK structs include one trailing array element and may have padding.
+// Use the fixed prefix as a minimum; the actual name offset is in each record.
+const V2_HEADER: usize = offset_of!(USN_RECORD_V2, FileName);
+const V3_HEADER: usize = offset_of!(USN_RECORD_V3, FileName);
+const V4_HEADER: usize = offset_of!(USN_RECORD_V4, Extents);
 
 // All offsets are byte offsets. The returned buffers need not be aligned for Rust structs.
 fn field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]> {
@@ -30,8 +39,10 @@ impl State {
             60.. => {
                 let min = u16::from_le_bytes(field(data, 56)?);
                 let max = u16::from_le_bytes(field(data, 58)?);
+                // V4 describes modified ranges only. We need a named record
+                // version for ordinary changes, including directory operations.
                 ensure!(
-                    min >= 2 && min <= max && max <= 4,
+                    (2..=3).contains(&min) && min <= max && max <= 4,
                     "Unsupported NTFS journal versions {min}–{max}"
                 );
                 Some((min, max))
@@ -79,12 +90,19 @@ impl State {
     ) -> Result<i64> {
         // Use NTFS's continuation USN because padding may separate journal records.
         let next = i64::from_le_bytes(field(page, 0)?);
-        ensure!(
-            page.len() > 8 && next > start,
-            "USN journal did not advance"
-        );
+        ensure!(start >= 0 && next > start, "USN journal did not advance");
         let mut floor = start;
         let mut rest = &page[8..];
+        if rest.is_empty() {
+            // Windows can return only the continuation. With every reason
+            // requested, accept only a page tail too short for any record.
+            ensure!(
+                start % 8 == 0
+                    && next % i64::from(USN_PAGE_SIZE) == 0
+                    && next - start < V2_HEADER as i64,
+                "Unexplained gap in NTFS journal"
+            );
+        }
         // Legacy READ_USN_JOURNAL_DATA_V0 requests can only return V2 records.
         let (min, max) = self.versions.unwrap_or((2, 2));
         while !rest.is_empty() {
@@ -97,9 +115,9 @@ impl State {
                 "Unexpected USN record version {major}"
             );
             let header = match major {
-                2 => 60,
-                3 => 76,
-                4 => 64,
+                2 => V2_HEADER,
+                3 => V3_HEADER,
+                4 => V4_HEADER,
                 _ => bail!("Unsupported USN record version {major}"),
             };
             ensure!(
@@ -112,8 +130,12 @@ impl State {
                 (floor..next).contains(&usn),
                 "USN record out of order or outside its page"
             );
+            floor = usn + 1;
+            rest = tail;
             if usn >= end {
-                break; // New writes can share the last page with the requested interval.
+                // Ignore later writes, but still check the rest of this page
+                // for records that jump back into the requested interval.
+                continue;
             }
 
             if major >= 3 {
@@ -156,8 +178,6 @@ impl State {
                 "NTFS directory slot reused"
             );
             *prior = (sequence, directory || prior.1);
-            floor = usn + 1;
-            rest = tail;
         }
         Ok(next)
     }
