@@ -584,6 +584,46 @@ fn stale_extensions_and_missing_listed_data_fail() {
 }
 
 #[test]
+fn preferred_win32_link_in_an_extension_beats_a_posix_base_link() -> Result<()> {
+    let mut disk = fragmented(512, 1024, 512);
+    // A file with several hard links can spill $FILE_NAME out of the base
+    // without moving either standard information or the initial data extent.
+    let list = [
+        list_item(STANDARD_INFO, 20, 0),
+        list_item(FILE_NAME, 20, 0),
+        list_item(FILE_NAME, 21, 0),
+        list_item(DATA, 20, 0),
+    ]
+    .concat();
+    disk.set(
+        20,
+        1,
+        [
+            info(0),
+            resident(ATTRIBUTE_LIST, &list),
+            link("posix", 0, 11),
+            resident(DATA, &[1, 2]),
+        ],
+    );
+    disk.edit(20)[18] = 2;
+    disk.set(21, 1, [link("windows", 3, 5)]);
+    put(disk.edit(21), 32, reference(20));
+    let pos = (70 + 2 * 20 - 5) * 512;
+    disk.bytes[pos..pos + 1024].copy_from_slice(&disk.records[&20]);
+    let entries = disk.read()?;
+    let file = entries.iter().find(|e| e.id == 20).unwrap();
+    assert_eq!(
+        (file.name.as_str(), file.parent_id, file.size),
+        ("windows", 5, 2)
+    );
+    assert_eq!(disk.many(&[20])?[0], *file);
+    // Even with a usable base name, don't trust a reused extension record.
+    disk.edit(21)[38] ^= 1;
+    assert!(disk.read().unwrap_err().is::<TreeChanged>());
+    Ok(())
+}
+
+#[test]
 fn crosses_four_mib_boundary_without_per_record_requests() -> Result<()> {
     let mut disk = Disk::new(512, 1024, 512);
     disk.cluster = 4096;

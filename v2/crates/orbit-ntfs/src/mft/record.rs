@@ -282,8 +282,10 @@ impl Fields {
     }
 
     pub(super) fn needs_list(&self, record: &Record<'_>) -> bool {
+        // A POSIX hard link is usable, but an extension can still contain a
+        // higher-ranked Win32 link with a different parent.
         self.has_list
-            && (self.rank < 2 || !self.has_info || (!record.directory && self.data.is_none()))
+            && (self.rank < 3 || !self.has_info || (!record.directory && self.data.is_none()))
     }
 
     pub(super) fn finish(
