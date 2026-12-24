@@ -268,7 +268,7 @@ export default function App() {
         onSave={() => saved ? remove(saved) : setReview(old => [...old, { item: selected, volume }])} onOpen={open} onError={setNotice} /> :
         !summary ? <ScanPanel {...options} /> : <div className="center-message">{error ? 'Inspector unavailable' : 'Reading details…'}</div>}
     </aside>}
-    {(modal === 'settings' || modal === 'guide') && <Settings guide={modal === 'guide'} display={display} onClose={close} />}
+    {(modal === 'settings' || modal === 'guide') && <Settings guide={modal === 'guide'} display={display} scans={catalog.scans} onClose={close} />}
     {modal === 'compare' && <Compare volume={volume} onClose={close} />}
     {modal === 'review' && <Review entries={review} onClose={close} onOpen={inspect} onRemove={remove} />}
     {modal === 'options' && <Dialog title={`Scan ${label}`} onClose={close}>

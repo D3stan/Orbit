@@ -77,6 +77,43 @@
   font-weight: 600;
 }
 .guide-steps kbd { font: 11px Consolas, monospace; color: var(--ink); background: var(--control); border-radius: 4px; padding: 2px 4px; }
+.settings-body:has(.mcp-privacy, .config-preview) { height: min(620px, calc(92vh - 56px)); }
+.settings-content h3:focus { outline: none; }
+.settings-content code { font: 12px Consolas, monospace; color: #b9d8ff; }
+.mcp-privacy { display: flex; gap: 9px; }
+.mcp-privacy svg { color: #79afff; margin-top: 2px; }
+.scan-picker { overflow: auto; max-height: min(29vh, 210px); }
+.scan-picker label { align-items: center; padding: 10px 13px; }
+.scan-picker label + label { border-top: 1px solid var(--line); }
+.scan-picker label:has(:checked) { background: #4d96ff14; }
+.scan-picker svg { color: #79afff; }
+.scan-picker label span span { font-size: 11px; margin-top: 1px; color: var(--muted); }
+.scan-picker small { margin-left: auto; font-size: 11.5px; }
+.no-scans, .server-error { padding: 14px; }
+.server-error button { margin-top: 10px; }
+.elevated-consent { background: #ffb6670a; border-color: #ffb66745; }
+.elevated-consent strong, .settings-content .fast-warning { color: var(--amber); }
+.settings-content .fast-warning { margin-top: 6px; }
+.client-choices { align-self: start; display: flex; padding: 3px; gap: 3px; border-radius: 8px; background: var(--canvas); }
+.client-choices button { border-radius: 6px; padding: 6px 13px; color: var(--subtle); font-size: 12px; }
+.client-choices button:hover { background: #ffffff0c; }
+.client-choices button[aria-pressed=true] { background: var(--control); color: var(--ink); }
+.config-preview textarea {
+  display: block;
+  width: 100%;
+  height: clamp(125px, 22vh, 185px);
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #18191d;
+  color: #c4dcff;
+  font: 12px/1.5 Consolas, monospace;
+  user-select: text;
+  resize: vertical;
+  min-height: 95px;
+  margin-bottom: 10px;
+}
+.settings-content .agent-prompt { border-left: 2px solid var(--blue); padding: 5px 11px; margin: 7px 0; color: var(--ink); background: #4d96ff0d; }
 @media (max-width: 670px) {
   .settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: calc(92vh - 56px); }
   .settings-body nav { flex-direction: row; border-right: none; border-bottom: 1px solid var(--line); padding: 6px; }

@@ -10,8 +10,10 @@ export type Comparison = {baselineDay:number; currentDay:number; changes:Change[
 export type Search = {parent?:string; query?:string; minBytes?:number; beforeUtc?:number; foldersOnly?:boolean; filesOnly?:boolean; limit?:number; offset?:number};
 export type Progress = {volume:string; stage:string; count:number};
 export type MapMode = 'sunburst' | 'treemap';
+export type McpSetup = {executable:string; available:boolean; indexDir:string|null};
 export type MapProps = {root:Item; items:Item[]; mode:MapMode; selectedId?:string; onSelect:(item:Item)=>void; onOpen:(item:Item)=>void; onUp:()=>void};
 export const api = {
+  mcpSetup: () => invoke<McpSetup>('mcp_setup'),
   locations: () => invoke<{drives:Drive[]; folders:Location[]; scans:Summary[]; readerError:string|null}>('locations'),
   pick: () => invoke<string|null>('pick_folder'),
   scan: (volume:string, fast=false, force=false, watch=false) => invoke<Summary>('scan',{volume,fast,force,watch}),
