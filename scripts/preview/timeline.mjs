@@ -96,7 +96,8 @@ export async function compose({ images, clips, dpr, inputY, target }) {
       box(x, y, width, height, 34, '#202125'); ctx.clip();
       const settings = at(9.67, 10.33), example = at(12.68, 13.32);
       if (settings < 1) {
-        const offset = at(5.55, 6.45) * (images.tiles.height * scale / dpr - height);
+        // Keep both tile names above the results and crop the status strip.
+        const offset = at(5.55, 6.45) * (images.tiles.height * scale / dpr - height - 104);
         const top = y - offset - 105 * settings;
         const typed = Math.floor((t - 6.75) * 8);
         picture(t < 6.5 ? 'tiles' : t < 7.5 ? 'scope' : 'results', x, top, scale);
