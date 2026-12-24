@@ -1,0 +1,164 @@
+//! Implementation shared with the standalone worker binary. Tests supply only
+//! synthetic metadata providers; the library never opens a volume.
+
+use crate::{
+    check_cancel,
+    protocol::{self, MAX_ENTRIES, Packet},
+    windows::{self, IO_TIMEOUT, Pipe},
+};
+use anyhow::{Context, Result, bail, ensure};
+use orbit_core::{Cursor, Entry};
+use std::{
+    ffi::OsString,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+const IDLE: Duration = Duration::from_secs(600);
+
+type Read = fn(&str, &AtomicBool, &mut dyn FnMut(Entry) -> Result<()>) -> Result<()>;
+
+pub struct Metadata {
+    pub capture: fn(&str) -> Result<Cursor>,
+    pub changed: fn(&str, Cursor, Cursor, &AtomicBool) -> Result<Vec<i64>>,
+    pub read: Read,
+    pub read_many: fn(&str, &[i64], &AtomicBool) -> Result<Vec<Entry>>,
+}
+
+fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(String, u32, String)> {
+    let mut next = || {
+        args.next()
+            .and_then(|arg| arg.into_string().ok())
+            .context("Invalid reader arguments")
+    };
+    let nonce = next()?;
+    windows::pipe_name(&nonce)?;
+    let pid = next()?;
+    ensure!(
+        pid.bytes().all(|c| c.is_ascii_digit()),
+        "Invalid parent process ID"
+    );
+    let pid = pid.parse::<u32>()?;
+    let drive = protocol::drive(&next()?)?;
+    ensure!(
+        pid != 0 && args.next().is_none(),
+        "Invalid reader arguments"
+    );
+    Ok((nonce, pid, drive))
+}
+
+pub fn run(metadata: Metadata) -> Result<()> {
+    let (nonce, pid, drive) = arguments(std::env::args_os().skip(1))?;
+    ensure!(windows::elevated()?, "Reader requires elevation");
+    let pipe = Pipe::connect(&nonce, pid)?;
+    windows::ensure_local(drive.as_bytes()[0])?;
+    serve(pipe, &drive, metadata)
+}
+
+fn serve(pipe: Pipe, drive: &str, metadata: Metadata) -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    let deadline = Mutex::new(Instant::now() + IO_TIMEOUT);
+    std::thread::scope(|scope| {
+        let (done, stop) = mpsc::channel::<()>();
+        let watch = (&pipe, &cancel, &deadline);
+        // Monitor even during a silent journal/MFT operation. PeekNamedPipe is
+        // nonblocking on this overlapped handle and consumes no request bytes.
+        scope.spawn(move || {
+            let (pipe, cancel, deadline) = watch;
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                stop.recv_timeout(Duration::from_millis(50))
+            {
+                if !pipe.connected() || Instant::now() >= *deadline.lock().unwrap() {
+                    cancel.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        });
+        let _stop_monitor_on_exit = done;
+        let mut send = |packet| {
+            pipe.send(&packet, &cancel)?;
+            *deadline.lock().unwrap() = Instant::now() + IO_TIMEOUT;
+            Ok(())
+        };
+        send(Packet::Hello(drive.as_bytes()[0]))?;
+        loop {
+            let idle = Instant::now() + IDLE;
+            *deadline.lock().unwrap() = idle;
+            let command = match pipe.receive(&cancel, idle) {
+                Err(_) if !pipe.connected() => return Ok(()),
+                result => result?,
+            };
+            *deadline.lock().unwrap() = Instant::now() + IO_TIMEOUT;
+            check_cancel(&cancel)?;
+            dispatch(&metadata, drive, command, &cancel, &mut send)?;
+        }
+    })
+}
+
+fn dispatch(
+    metadata: &Metadata,
+    drive: &str,
+    command: Packet,
+    cancel: &AtomicBool,
+    send: &mut dyn FnMut(Packet) -> Result<()>,
+) -> Result<()> {
+    match command {
+        Packet::Capture => send(match (metadata.capture)(drive) {
+            Ok(cursor) if cursor.next_usn >= 0 => Packet::Checkpoint(cursor),
+            _ => Packet::JournalUnavailable,
+        }),
+        Packet::Changed(from, to) => {
+            if !protocol::valid_interval(from, to) {
+                return send(Packet::JournalUnavailable);
+            }
+            send(match (metadata.changed)(drive, from, to, cancel) {
+                Ok(ids) if protocol::check_ids(&ids).is_ok() => Packet::Ids(ids),
+                _ => Packet::JournalUnavailable,
+            })
+        }
+        Packet::Read | Packet::ReadMany(_) => {
+            let mut entries = Vec::with_capacity(MAX_ENTRIES);
+            let mut write_failed = false;
+            let mut emit = |entry| {
+                check_cancel(cancel)?;
+                entries.push(entry);
+                if entries.len() == MAX_ENTRIES {
+                    if let Err(error) = send(Packet::Entries(std::mem::take(&mut entries))) {
+                        write_failed = true;
+                        return Err(error);
+                    }
+                    entries.reserve(MAX_ENTRIES);
+                }
+                Ok(())
+            };
+            let result = if let Packet::ReadMany(ids) = command {
+                (metadata.read_many)(drive, &ids, cancel).and_then(|records| {
+                    ensure!(records.len() <= ids.len(), "Unexpected NTFS record count");
+                    records.into_iter().try_for_each(&mut emit)
+                })
+            } else {
+                (metadata.read)(drive, cancel, &mut emit)
+            };
+            if let Err(error) = result {
+                // A failed write can leave a partial frame; never append to it.
+                // Do not forward arbitrary error text, system data or content.
+                if !write_failed && !cancel.load(Ordering::Acquire) {
+                    let _ = send(Packet::Failure);
+                }
+                return Err(error);
+            }
+            if !entries.is_empty() {
+                send(Packet::Entries(entries))?;
+            }
+            send(Packet::End)
+        }
+        _ => bail!("Unexpected reader command"),
+    }
+}
+
+#[cfg(test)]
+mod tests;
