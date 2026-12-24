@@ -41,7 +41,7 @@ fn dir((id, sequence): Key, (parent_id, parent_sequence): Key, name: &str) -> Nt
 }
 
 fn root() -> NtfsEntry {
-    dir(TOP, (0, TOP.1), ".")
+    dir(TOP, (0, 0), ".")
 }
 
 fn file(key: Key, parent: Key, name: &str, mib: i64) -> NtfsEntry {
@@ -350,6 +350,140 @@ fn deleted_final_generation_does_not_imply_deleted_descendants() -> Result<()> {
         ..collision()
     };
     assert_repairs(&before, &after, &[deleted], &[21])
+}
+
+#[test]
+fn journal_listed_child_moving_out_still_needs_a_stable_live_read() -> Result<()> {
+    let before = original();
+    let child = change((21, 1), false);
+    let arrival = change((22, 1), false);
+    let changes = [collision(), child, arrival];
+    let after = [
+        root(),
+        dir(NEW, TOP, "new"),
+        file((22, 1), NEW, "arrived", 3),
+        file((21, 1), TOP, "child", 2),
+    ];
+    assert_repairs(&before, &after, &changes, &[21, 22])?;
+    for stream in [None, Some(before.as_slice())] {
+        assert_rejected(&before, &mut Volume::new(stream, &after[..3], &changes))?;
+        for slot in [child, arrival] {
+            let mut reader = Volume::new(stream, &after, &changes);
+            reader.fence = POST;
+            reader.fence_after = Some(slot.id);
+            reader.tail.push(JournalSlot {
+                deleted: true,
+                ..slot
+            });
+            assert_rejected(&before, &mut reader)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_older_terminal_delete_cannot_remove_a_newer_staged_directory() -> Result<()> {
+    let staged = [root(), dir((20, 9), TOP, "later")];
+    let deleted = JournalSlot {
+        deleted: true,
+        ..change(OLD, true)
+    };
+    assert_rejected(
+        &original(),
+        &mut Volume::new(Some(&staged), &[root()], &[deleted]),
+    )
+}
+
+#[test]
+fn staged_directory_children_follow_the_staged_generation() -> Result<()> {
+    let staged = replacement();
+    let later = (20, 9);
+    let after = [
+        root(),
+        dir(later, TOP, "later"),
+        file((21, 2), TOP, "moved", 3),
+    ];
+    // The live traversal can see D8 partway through the journal interval.
+    for (last, current) in [(NEW.1, &staged), (later.1, &after)] {
+        let slot = JournalSlot {
+            last,
+            ..collision()
+        };
+        let mut reader = Volume::new(Some(&staged), current, &[slot]);
+        let mut db = Connection::open_in_memory()?;
+        reader.run(&mut db)?;
+        assert_eq!(snapshot(&db)?, snapshot(&clean(current, END)?)?);
+        if last == later.1 {
+            assert!(reader.requested.contains(&21));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn final_occupant_must_match_the_journal_type_when_known() -> Result<()> {
+    let before = original();
+    let as_file = [root(), file(NEW, TOP, "file", 1)];
+    let as_dir = [root(), dir(NEW, TOP, "new")];
+    let slot = |directory| JournalSlot {
+        last_directory: Some(directory),
+        ..collision()
+    };
+    assert_repairs(&before, &as_file, &[slot(false)], &[21])?;
+    for stream in [None, Some(before.as_slice())] {
+        assert_rejected(&before, &mut Volume::new(stream, &as_file, &[slot(true)]))?;
+        assert_rejected(&before, &mut Volume::new(stream, &as_dir, &[slot(false)]))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn data_only_tail_on_another_generation_of_the_move_destination_is_unsafe() -> Result<()> {
+    let mut before = original().to_vec();
+    before.push(dir(SAFE, TOP, "safe"));
+    let after = [
+        root(),
+        dir(NEW, TOP, "new"),
+        file((21, 1), SAFE, "child", 2),
+        dir(SAFE, TOP, "safe"),
+    ];
+    assert_repairs(&before, &after, &[collision()], &[21])?;
+    for stream in [None, Some(before.as_slice())] {
+        let mut reader = Volume::new(stream, &after, &[collision()]);
+        reader.fence = POST;
+        reader.fence_after = Some(21);
+        reader.tail.push(JournalSlot {
+            structural: false,
+            ..change((SAFE.0, SAFE.1 + 1), true)
+        });
+        assert_rejected(&before, &mut reader)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_repair_stops_after_eight_extra_rounds_without_a_checkpoint() -> Result<()> {
+    let chain = |first: Key| {
+        let mut tree = vec![root(), dir(first, TOP, "first")];
+        let mut parent = first;
+        for id in 40..51 {
+            let key = (id, first.1);
+            tree.push(dir(key, parent, "nested"));
+            parent = key;
+        }
+        tree
+    };
+    let before = chain(OLD);
+    let after = chain(NEW);
+    let mut db = Connection::open_in_memory()?;
+    let mut reader = Volume::new(Some(&before), &after, &[collision()]);
+    assert!(reader.run(&mut db).is_err());
+    // Slot 20 is the initial read; each extra round discovers one child.
+    assert!(reader.requested.contains(&47));
+    assert!(!reader.requested.contains(&48));
+    assert_eq!(writer::checkpoint(&db)?, None);
+    assert!(catalog::summary(&db).is_err());
+    Ok(())
 }
 
 #[test]
