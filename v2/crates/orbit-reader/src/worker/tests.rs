@@ -198,30 +198,65 @@ fn partial_consumption_and_cancellation_close_session() -> Result<()> {
 }
 
 #[test]
-fn disconnect_cancels_even_when_no_records_were_emitted() -> Result<()> {
-    let (server, worker) = test_pair()?;
-    let cancel = AtomicBool::new(false);
+fn cancellation_interrupts_a_pending_read_and_a_silent_provider() -> Result<()> {
+    use std::sync::OnceLock;
+
+    // Wait for the provider to start before cancelling. Dropping the server
+    // earlier could discard the command before the worker ever saw it.
+    static STARTED: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+    let (tx, rx) = mpsc::sync_channel(1);
+    STARTED.set(tx).unwrap();
     let mut metadata = mock();
     metadata.read = |_, stop, _| {
-        // A mock provider with a bounded wait to detect a missed disconnect.
+        STARTED.get().unwrap().send(())?;
         let deadline = Instant::now() + Duration::from_secs(3);
         while !stop.load(Ordering::Acquire) {
             ensure!(Instant::now() < deadline, "missed disconnect");
-            thread::yield_now();
+            thread::park_timeout(Duration::from_millis(5));
         }
         bail!("worker cancelled")
     };
-    let handle = thread::spawn(move || serve(worker, DRIVE, metadata));
-    assert_eq!(server.response(&cancel)?, Packet::Hello(b'Q'));
-    server.send(&Packet::Read, &cancel)?;
-    // Give the worker a positive acknowledgement of request receipt before
-    // dropping the server, which discards all unread pipe bytes.
-    let deadline = Instant::now() + Duration::from_millis(150);
-    assert!(server.receive(&cancel, deadline).is_err());
-    drop(server);
+    let (mut client, handle) = session(metadata)?;
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let read = scope.spawn(|| client.read(&cancel, &mut |_| panic!("unexpected data")));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.store(true, Ordering::Release);
+        let error = read.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    });
+    assert!(client.capture().is_err());
     assert_eq!(
         handle.join().unwrap().unwrap_err().to_string(),
         "worker cancelled"
+    );
+    Ok(())
+}
+
+#[test]
+fn metadata_failure_after_a_batch_is_terminal_and_redacted() -> Result<()> {
+    let mut metadata = mock();
+    metadata.read = |_, _, emit| {
+        for id in 0..MAX_ENTRIES as i64 {
+            emit(entry(id))?;
+        }
+        bail!("private diagnostic")
+    };
+    let (mut client, handle) = session(metadata)?;
+    let mut count = 0;
+    let error = client
+        .read(&AtomicBool::new(false), &mut |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(count, MAX_ENTRIES);
+    assert!(error.to_string().contains("could not finish"));
+    assert!(!format!("{error:#}").contains("private diagnostic"));
+    assert!(client.capture().is_err());
+    assert_eq!(
+        handle.join().unwrap().unwrap_err().to_string(),
+        "private diagnostic"
     );
     Ok(())
 }

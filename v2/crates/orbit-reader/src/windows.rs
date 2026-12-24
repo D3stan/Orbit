@@ -1,7 +1,7 @@
 //! Windows-only transport. The unelevated process owns the only pipe instance.
 
 use crate::{check_cancel, protocol::Packet};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use std::{
     ffi::OsStr,
     io,
@@ -377,7 +377,7 @@ impl Pipe {
                 .io(cancel, deadline, None, |h, op| unsafe {
                     WriteFile(h, rest.as_ptr(), rest.len() as u32, null_mut(), op)
                 })
-                .context("Sending NTFS reader packet")?;
+                .map_err(|error| anyhow!("Sending NTFS reader packet: {error}"))?;
             ensure!(n != 0 && n <= rest.len(), "Incomplete NTFS reader write");
             rest = &rest[n..];
         }
@@ -395,7 +395,7 @@ impl Pipe {
                     .io(cancel, deadline, None, |h, op| unsafe {
                         ReadFile(h, rest.as_mut_ptr(), rest.len() as u32, null_mut(), op)
                     })
-                    .context("Receiving NTFS reader packet")?;
+                    .map_err(|error| anyhow!("Receiving NTFS reader packet: {error}"))?;
                 ensure!(n != 0 && n <= rest.len(), "Incomplete NTFS reader read");
                 rest = &mut rest[n..];
             }

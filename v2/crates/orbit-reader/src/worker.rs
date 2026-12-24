@@ -122,11 +122,15 @@ fn dispatch(
         }
         Packet::Read | Packet::ReadMany(_) => {
             let mut entries = Vec::with_capacity(MAX_ENTRIES);
+            let mut write_failed = false;
             let mut emit = |entry| {
                 check_cancel(cancel)?;
                 entries.push(entry);
                 if entries.len() == MAX_ENTRIES {
-                    send(Packet::Entries(std::mem::take(&mut entries)))?;
+                    if let Err(error) = send(Packet::Entries(std::mem::take(&mut entries))) {
+                        write_failed = true;
+                        return Err(error);
+                    }
                     entries.reserve(MAX_ENTRIES);
                 }
                 Ok(())
@@ -140,8 +144,11 @@ fn dispatch(
                 (metadata.read)(drive, cancel, &mut emit)
             };
             if let Err(error) = result {
-                // Never forward arbitrary error text, system data or content.
-                let _ = send(Packet::Failure);
+                // A failed write can leave a partial frame; never append to it.
+                // Do not forward arbitrary error text, system data or content.
+                if !write_failed && !cancel.load(Ordering::Acquire) {
+                    let _ = send(Packet::Failure);
+                }
                 return Err(error);
             }
             if !entries.is_empty() {

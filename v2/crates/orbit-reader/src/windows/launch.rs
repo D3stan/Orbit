@@ -13,6 +13,7 @@ fn sibling(host: &Path) -> Result<PathBuf> {
 
 #[cfg(not(test))]
 fn runas(path: PathBuf, args: String) -> Result<OwnedHandle> {
+    use anyhow::Context;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::{
         Win32::{
