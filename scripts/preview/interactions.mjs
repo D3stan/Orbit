@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { checkRescanRequests } from './rescan.mjs';
 
 // Start and finish on the indexed preview drive with both side panels visible.
 export async function checkInteractions(page) {
@@ -96,4 +97,5 @@ export async function checkInteractions(page) {
   await sunburst.waitFor();
   assert.equal(await page.getByRole('dialog').count(), 0);
   assert.equal(await page.getByRole('alert').count(), 0);
+  await checkRescanRequests(page);
 }
