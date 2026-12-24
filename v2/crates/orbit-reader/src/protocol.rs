@@ -3,7 +3,7 @@
 
 use crate::JournalChurn;
 use anyhow::{Context, Result, bail, ensure};
-use orbit_core::{Cursor, Entry};
+use orbit_core::{Cursor, Entry, InvalidJournal};
 
 const VERSION: u8 = 3;
 const MAX_ID: i64 = 0x0000_ffff_ffff_ffff;
@@ -90,6 +90,7 @@ pub(crate) enum Packet {
     Failure(Stage, u32),
     TreeChanged,
     JournalChurn(JournalChurn),
+    InvalidJournal(InvalidJournal),
 }
 
 impl Packet {
@@ -154,6 +155,7 @@ impl Packet {
                 JournalChurn::TooManyChanges => 14,
                 JournalChurn::DirectoryReused => 15,
             }),
+            Self::InvalidJournal(reason) => out.extend([16, *reason as u8]),
         }
         let len = out.len() - 4;
         ensure!(len <= MAX_PAYLOAD, "Oversized reader packet");
@@ -261,6 +263,19 @@ impl Packet {
             13 => Self::JournalChurn(JournalChurn::Trimmed),
             14 => Self::JournalChurn(JournalChurn::TooManyChanges),
             15 => Self::JournalChurn(JournalChurn::DirectoryReused),
+            16 => Self::InvalidJournal(match take(&mut data)? {
+                [1] => InvalidJournal::Stalled,
+                [2] => InvalidJournal::Gap,
+                [3] => InvalidJournal::Version,
+                [4] => InvalidJournal::Length,
+                [5] => InvalidJournal::Order,
+                [6] => InvalidJournal::FileId,
+                [7] => InvalidJournal::Extents,
+                [8] => InvalidJournal::Name,
+                [9] => InvalidJournal::Regressed,
+                [10] => InvalidJournal::Replaced,
+                _ => bail!("Unknown NTFS journal failure"),
+            }),
             _ => bail!("Unknown NTFS reader message"),
         };
         ensure!(data.is_empty(), "Unexpected data in NTFS reader packet");
@@ -404,6 +419,16 @@ mod tests {
             Packet::JournalChurn(JournalChurn::Trimmed),
             Packet::JournalChurn(JournalChurn::TooManyChanges),
             Packet::JournalChurn(JournalChurn::DirectoryReused),
+            Packet::InvalidJournal(InvalidJournal::Stalled),
+            Packet::InvalidJournal(InvalidJournal::Gap),
+            Packet::InvalidJournal(InvalidJournal::Version),
+            Packet::InvalidJournal(InvalidJournal::Length),
+            Packet::InvalidJournal(InvalidJournal::Order),
+            Packet::InvalidJournal(InvalidJournal::FileId),
+            Packet::InvalidJournal(InvalidJournal::Extents),
+            Packet::InvalidJournal(InvalidJournal::Name),
+            Packet::InvalidJournal(InvalidJournal::Regressed),
+            Packet::InvalidJournal(InvalidJournal::Replaced),
         ] {
             let frame = packet.encode().unwrap();
             assert_eq!(receive(&frame).unwrap(), packet);
@@ -470,6 +495,10 @@ mod tests {
             &[13, 0],
             &[14, 0],
             &[15, 0],
+            &[16],
+            &[16, 0],
+            &[16, 11],
+            &[16, 1, 1],
             &[255],
         ] {
             assert!(Packet::decode(packet).is_err());

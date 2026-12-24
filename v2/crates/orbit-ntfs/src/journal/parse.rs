@@ -3,7 +3,7 @@ use std::mem::offset_of;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
-use orbit_core::Cursor;
+use orbit_core::{Cursor, InvalidJournal};
 use windows_sys::Win32::System::Ioctl::{
     USN_PAGE_SIZE, USN_RECORD_V2, USN_RECORD_V3, USN_RECORD_V4,
 };
@@ -71,11 +71,11 @@ impl State {
     pub fn validate(&self, from: Cursor, to: Cursor) -> Result<()> {
         ensure!(
             self.current.serial == from.serial && self.current.journal_id == from.journal_id,
-            "The volume or NTFS journal was replaced"
+            InvalidJournal::Replaced
         );
         ensure!(
             to.next_usn <= self.current.next_usn,
-            "The NTFS journal moved backwards"
+            InvalidJournal::Regressed
         );
         ensure!(from.next_usn >= self.first, Churn::Trimmed);
         Ok(())
@@ -90,8 +90,8 @@ impl State {
         cancel: &AtomicBool,
     ) -> Result<i64> {
         // Use NTFS's continuation USN because padding may separate journal records.
-        let next = i64::from_le_bytes(field(page, 0)?);
-        ensure!(start >= 0 && next > start, "USN journal did not advance");
+        let next = i64::from_le_bytes(field(page, 0).context(InvalidJournal::Length)?);
+        ensure!(start >= 0 && next > start, InvalidJournal::Stalled);
         let mut floor = start;
         let mut rest = &page[8..];
         if rest.is_empty() {
@@ -102,36 +102,30 @@ impl State {
                 start % 8 == 0
                     && next % i64::from(USN_PAGE_SIZE) == 0
                     && next - start < i64::from(USN_PAGE_SIZE),
-                "Unexplained gap in NTFS journal"
+                InvalidJournal::Gap
             );
         }
         // Legacy READ_USN_JOURNAL_DATA_V0 requests can only return V2 records.
         let (min, max) = self.versions.unwrap_or((2, 2));
         while !rest.is_empty() {
             check_cancel(cancel)?;
-            ensure!(rest.len() >= 8, "Truncated USN record header");
+            ensure!(rest.len() >= 8, InvalidJournal::Length);
             let length = u32::from_le_bytes(field(rest, 0)?) as usize;
             let major = u16::from_le_bytes(field(rest, 4)?);
-            ensure!(
-                (min..=max).contains(&major),
-                "Unexpected USN record version {major}"
-            );
+            ensure!((min..=max).contains(&major), InvalidJournal::Version);
             let header = match major {
                 2 => V2_HEADER,
                 3 => V3_HEADER,
                 4 => V4_HEADER,
-                _ => bail!("Unsupported USN record version {major}"),
+                _ => bail!(InvalidJournal::Version),
             };
             ensure!(
                 length >= header && length <= rest.len() && length % 8 == 0,
-                "Invalid USN record length"
+                InvalidJournal::Length
             );
             let (record, tail) = rest.split_at(length);
             let usn = i64::from_le_bytes(field(record, if major == 2 { 24 } else { 40 })?);
-            ensure!(
-                (floor..next).contains(&usn),
-                "USN record out of order or outside its page"
-            );
+            ensure!((floor..next).contains(&usn), InvalidJournal::Order);
             floor = usn + 1;
             rest = tail;
             if usn >= end {
@@ -143,7 +137,7 @@ impl State {
             if major >= 3 {
                 ensure!(
                     u64::from_le_bytes(field(record, 16)?) == 0,
-                    "A 128-bit file ID cannot be mapped to an NTFS record"
+                    InvalidJournal::FileId
                 );
             }
             if major == 4 {
@@ -151,14 +145,14 @@ impl State {
                 let size = usize::from(u16::from_le_bytes(field(record, 62)?));
                 ensure!(
                     size >= 16 && count <= (length - header) / size,
-                    "Invalid USN extent array"
+                    InvalidJournal::Extents
                 );
             } else {
                 let bytes = usize::from(u16::from_le_bytes(field(record, header - 4)?));
                 let offset = usize::from(u16::from_le_bytes(field(record, header - 2)?));
                 ensure!(
                     (offset | bytes) & 1 == 0 && offset >= header && offset + bytes <= length,
-                    "Invalid USN file name bounds"
+                    InvalidJournal::Name
                 );
             }
 

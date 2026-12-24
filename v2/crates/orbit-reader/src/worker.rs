@@ -176,6 +176,10 @@ fn journal_failure(
 ) -> Result<()> {
     let code = diagnostic::code(&error);
     if stage == Stage::Changed {
+        if let Some(issue) = error.downcast_ref::<orbit_core::InvalidJournal>() {
+            send(Packet::InvalidJournal(*issue))?;
+            return Err(error);
+        }
         if let Some(reason) = error.downcast_ref::<JournalChurn>() {
             return send(Packet::JournalChurn(*reason));
         }

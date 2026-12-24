@@ -170,6 +170,9 @@ impl Client {
             self.verify(cancel)?;
             match packet {
                 Packet::Failure(stage, code) => return Err(diagnostic::failure(stage, code)),
+                Packet::InvalidJournal(issue) if matches!(command, Packet::Changed(..)) => {
+                    return Err(issue.into());
+                }
                 Packet::JournalChurn(reason) if matches!(command, Packet::Changed(..)) => {
                     self.pipe = Some(pipe);
                     return Err(anyhow::Error::new(JournalUnavailable).context(reason));

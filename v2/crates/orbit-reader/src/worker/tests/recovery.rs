@@ -51,6 +51,22 @@ fn changed_reports_each_churn_reason_and_preserves_the_approved_session() -> Res
 }
 
 #[test]
+fn parser_diagnostics_are_specific_redacted_and_terminal() -> Result<()> {
+    use orbit_core::InvalidJournal;
+    let mut metadata = mock();
+    metadata.changed = |_, _, _, _| Err(anyhow::Error::new(InvalidJournal::Order).context(PRIVATE));
+    let (mut client, worker) = session(metadata)?;
+    let error = client
+        .changed(CURSOR, CURSOR, &AtomicBool::new(false))
+        .unwrap_err();
+    assert_eq!(redacted(&error), InvalidJournal::Order.to_string());
+    assert!(!error.is::<JournalUnavailable>() && !error.is::<JournalChurn>());
+    assert!(client.pipe.is_none());
+    assert!(worker.join().unwrap().is_err());
+    Ok(())
+}
+
+#[test]
 fn missing_journal_is_distinct_from_bad_data_or_access_denied() -> Result<()> {
     let mut metadata = mock();
     metadata.capture = |_, _| Err(private_os_error(ERROR_JOURNAL_NOT_ACTIVE));

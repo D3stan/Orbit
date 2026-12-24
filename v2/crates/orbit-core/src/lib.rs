@@ -29,6 +29,43 @@ pub struct Cursor {
     pub serial: u64,
 }
 
+/// Fixed diagnostics for an unusable journal response. No record data, names
+/// or arbitrary messages cross the reader pipe. None of these permits replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InvalidJournal {
+    Stalled = 1,
+    Gap = 2,
+    Version = 3,
+    Length = 4,
+    Order = 5,
+    FileId = 6,
+    Extents = 7,
+    Name = 8,
+    Regressed = 9,
+    Replaced = 10,
+}
+
+impl std::fmt::Display for InvalidJournal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let issue = match self {
+            Self::Stalled => "the read did not advance",
+            Self::Gap => "a page skipped an unexplained range",
+            Self::Version => "unsupported record version",
+            Self::Length => "invalid record length or truncated page",
+            Self::Order => "a record was out of order or outside its page",
+            Self::FileId => "a file identifier cannot be mapped to an NTFS record",
+            Self::Extents => "invalid extent array",
+            Self::Name => "invalid file name bounds",
+            Self::Regressed => "the journal moved backwards",
+            Self::Replaced => "the volume or journal was replaced",
+        };
+        write!(f, "Cannot replay the NTFS USN journal: {issue}.")
+    }
+}
+
+impl std::error::Error for InvalidJournal {}
+
 // The public API uses decimal strings for record IDs: Windows file identifiers
 // and synthetic IDs can be wider than JavaScript's safe integer range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
