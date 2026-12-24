@@ -113,24 +113,52 @@ fn inaccessible_child_counts_once_and_bad_roots_fail() -> Result<()> {
     Ok(())
 }
 
+fn make_junction(sandbox: &Path) -> Result<()> {
+    let target = sandbox.join("target");
+    fs::create_dir(&target)?;
+    fs::write(target.join("unseen"), b"x")?;
+    let output = Command::new("cmd.exe")
+        .current_dir(sandbox)
+        .args(["/d", "/c", "mklink", "/J", r"root\link", "target"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
 #[test]
 fn rejects_junction_root_and_lists_child_junction_as_leaf() -> Result<()> {
     let sandbox = tempdir()?;
     let root = sandbox.path().join("root");
-    let target = sandbox.path().join("target");
     fs::create_dir(&root)?;
-    fs::create_dir(&target)?;
-    fs::write(target.join("unseen"), b"x")?;
-    let output = Command::new("cmd.exe")
-        .current_dir(sandbox.path())
-        .args(["/d", "/c", "mklink", "/J", r"root\link", "target"])
-        .output()?;
-    assert!(output.status.success(), "{output:?}");
+    make_junction(sandbox.path())?;
     let (skipped, rows) = collect(&root)?;
     assert_eq!((skipped, rows.len()), (0, 2));
     assert!(rows[1].is_directory && rows[1].reparse);
     assert!(collect(&root.join("link")).is_err());
     fs::remove_dir(root.join("link"))?;
+    Ok(())
+}
+
+#[test]
+fn rechecks_directory_replaced_with_a_junction_before_descent() -> Result<()> {
+    let sandbox = tempdir()?;
+    let root = sandbox.path().join("root");
+    let child = root.join("link");
+    fs::create_dir_all(&child)?;
+    let mut swapped = false;
+    let skipped = scan(&root, &AtomicBool::new(false), &mut |entry| {
+        assert_ne!(entry.name, "unseen");
+        if entry.name == "link" && !swapped {
+            assert!(!entry.reparse);
+            fs::remove_dir(&child)?;
+            make_junction(sandbox.path())?;
+            swapped = true;
+        }
+        Ok(())
+    })?;
+    assert!(swapped);
+    assert_eq!(skipped, 1);
+    fs::remove_dir(child)?;
     Ok(())
 }
 
