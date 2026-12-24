@@ -1,0 +1,153 @@
+use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context, Result, bail, ensure};
+use orbit_core::Cursor;
+
+use super::{MAX_IDS, check_cancel};
+
+const SLOT_MASK: i64 = 0x0000_ffff_ffff_ffff;
+
+// All offsets are byte offsets. The returned buffers need not be aligned for Rust structs.
+fn field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]> {
+    data.get(offset..)
+        .and_then(<[u8]>::first_chunk)
+        .copied()
+        .context("Truncated NTFS journal field")
+}
+
+pub(super) struct State {
+    pub current: Cursor,
+    first: i64,
+    // USN_JOURNAL_DATA_V0 does not advertise a version range.
+    pub versions: Option<(u16, u16)>,
+}
+
+impl State {
+    pub fn parse(data: &[u8], serial: u64) -> Result<Self> {
+        let versions = match data.len() {
+            56 => None,
+            60.. => {
+                let min = u16::from_le_bytes(field(data, 56)?);
+                let max = u16::from_le_bytes(field(data, 58)?);
+                ensure!(
+                    min >= 2 && min <= max && max <= 4,
+                    "Unsupported NTFS journal versions {min}–{max}"
+                );
+                Some((min, max))
+            }
+            _ => bail!("Incomplete NTFS journal information"),
+        };
+        let first = i64::from_le_bytes(field(data, 8)?);
+        let next_usn = i64::from_le_bytes(field(data, 16)?);
+        let lowest = i64::from_le_bytes(field(data, 24)?);
+        ensure!(
+            first >= 0 && lowest >= 0 && next_usn >= first.max(lowest),
+            "Invalid NTFS journal bounds"
+        );
+        Ok(Self {
+            current: Cursor {
+                journal_id: u64::from_le_bytes(field(data, 0)?),
+                next_usn,
+                serial,
+            },
+            // FirstUsn excludes trimmed records; LowestValidUsn excludes older journals.
+            first: first.max(lowest),
+            versions,
+        })
+    }
+
+    pub fn validate(&self, from: Cursor, to: Cursor) -> Result<()> {
+        ensure!(
+            self.current.serial == from.serial && self.current.journal_id == from.journal_id,
+            "The volume or NTFS journal was replaced"
+        );
+        ensure!(
+            from.next_usn >= self.first && to.next_usn <= self.current.next_usn,
+            "The requested USN interval is no longer available"
+        );
+        Ok(())
+    }
+
+    pub fn parse_page(
+        &self,
+        page: &[u8],
+        start: i64,
+        end: i64,
+        ids: &mut HashSet<i64>,
+        cancel: &AtomicBool,
+    ) -> Result<i64> {
+        // Use NTFS's continuation USN because padding may separate journal records.
+        let next = i64::from_le_bytes(field(page, 0)?);
+        ensure!(
+            page.len() > 8 && next > start,
+            "USN journal did not advance"
+        );
+        let mut floor = start;
+        let mut rest = &page[8..];
+        // Legacy READ_USN_JOURNAL_DATA_V0 requests can only return V2 records.
+        let (min, max) = self.versions.unwrap_or((2, 2));
+        while !rest.is_empty() {
+            check_cancel(cancel)?;
+            ensure!(rest.len() >= 8, "Truncated USN record header");
+            let length = u32::from_le_bytes(field(rest, 0)?) as usize;
+            let major = u16::from_le_bytes(field(rest, 4)?);
+            ensure!(
+                (min..=max).contains(&major),
+                "Unexpected USN record version {major}"
+            );
+            let header = match major {
+                2 => 60,
+                3 => 76,
+                4 => 64,
+                _ => bail!("Unsupported USN record version {major}"),
+            };
+            ensure!(
+                length >= header && length <= rest.len() && length % 8 == 0,
+                "Invalid USN record length"
+            );
+            let (record, tail) = rest.split_at(length);
+            let usn = i64::from_le_bytes(field(record, if major == 2 { 24 } else { 40 })?);
+            ensure!(
+                (floor..next).contains(&usn),
+                "USN record out of order or outside its page"
+            );
+            if usn >= end {
+                break; // New writes can share the last page with the requested interval.
+            }
+
+            if major >= 3 {
+                ensure!(
+                    u64::from_le_bytes(field(record, 16)?) == 0,
+                    "A 128-bit file ID cannot be mapped to an NTFS record"
+                );
+            }
+            if major == 4 {
+                let count = usize::from(u16::from_le_bytes(field(record, 60)?));
+                let size = usize::from(u16::from_le_bytes(field(record, 62)?));
+                ensure!(
+                    size >= 16 && count <= (length - header) / size,
+                    "Invalid USN extent array"
+                );
+            } else {
+                let bytes = usize::from(u16::from_le_bytes(field(record, header - 4)?));
+                let offset = usize::from(u16::from_le_bytes(field(record, header - 2)?));
+                ensure!(
+                    (offset | bytes) & 1 == 0 && offset >= header && offset + bytes <= length,
+                    "Invalid USN file name bounds"
+                );
+            }
+
+            // The upper 16 bits are a sequence number, which changes on slot reuse.
+            let slot = i64::from_le_bytes(field(record, 8)?) & SLOT_MASK;
+            ensure!(
+                ids.len() < MAX_IDS || ids.contains(&slot),
+                "More than {MAX_IDS} changed MFT records"
+            );
+            ids.insert(slot);
+            floor = usn + 1;
+            rest = tail;
+        }
+        Ok(next)
+    }
+}
