@@ -161,8 +161,7 @@ impl Reader for Volume<'_> {
         if from == to {
             return Ok(vec![]);
         }
-        // A fresh replay after interference is allowed, but fails here: the
-        // first batch alone cannot justify publishing either endpoint.
+        // Only the explicit extended fixture can justify advancing past END.
         if from == START && to == POST {
             return self
                 .extended
@@ -545,6 +544,42 @@ fn post_read_replacement_or_interference_invalidates_the_repair() -> Result<()> 
             assert_rejected(&before, &mut reader)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn progress_counts_only_collision_subjects_in_the_completed_interval() -> Result<()> {
+    let before = original();
+    let after = replacement();
+    let transient = JournalSlot {
+        id: 50,
+        deleted: true,
+        ..collision()
+    };
+    let file_only = JournalSlot {
+        id: 51,
+        directory: false,
+        ..transient
+    };
+    let mut reader = Volume::new(Some(&before), &after, &[collision(), transient, file_only]);
+    let mut db = Connection::open_in_memory()?;
+    let mut events = BTreeMap::new();
+    scan_ntfs(
+        &mut db,
+        "Q:",
+        &mut reader,
+        false,
+        &AtomicBool::new(false),
+        &mut |stage, count| {
+            events.insert(stage.to_owned(), count);
+        },
+    )?;
+    assert_eq!(events["Checking changed records"], 3);
+    assert_eq!(events["Checking reused directory records"], 2);
+    assert_eq!(events["Reused records with a final deletion"], 1);
+    assert_eq!(events["Rechecked additional children"], 1);
+    assert_eq!(events["Reconciled reused directory records"], 2);
+    assert_eq!(snapshot(&db)?, snapshot(&clean(&after, END)?)?);
     Ok(())
 }
 
