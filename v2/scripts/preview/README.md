@@ -21,3 +21,7 @@ npm.cmd --prefix v2/scripts/preview run preview -- "$env:LOCALAPPDATA\Temp\openc
 ```
 
 Expect `overview-large.png`, `overview-compact.png`, `populated-large.png` and `populated-compact.png` at the Tauri window's default (1420 × 900) and minimum (940 × 620) sizes, plus `treemap.png` and `compare.png`. The runner then tests map and list navigation, breadcrumbs, search, filters and the review list. Use the paths printed by the current run; the runner leaves earlier files in place.
+
+## Packaged desktop
+
+After publishing, run `.\v2\scripts\Test-Desktop.ps1` from the repository root in an interactive, non-elevated PowerShell session. This test requires WebView2 and the same current `Local State` seed as the preview. It indexes a temporary one-file folder with the packaged CLI, starts the actual desktop with an isolated index and seeded WebView2 profile, checks the search box, file listing and inspector through Windows UI Automation, then closes the application and removes the fixture. It never starts the elevated reader or clicks a control.
