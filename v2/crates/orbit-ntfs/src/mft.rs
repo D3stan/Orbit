@@ -1,0 +1,95 @@
+//! Read-only access to the NTFS master file table. IDs are record numbers; the
+//! sequence in a file reference is used to detect reuse, never as part of an ID.
+
+mod record;
+mod runs;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, Result, ensure};
+
+const ID_MASK: i64 = 0x0000_ffff_ffff_ffff;
+const STANDARD_INFO: u32 = 0x10;
+const ATTRIBUTE_LIST: u32 = 0x20;
+const FILE_NAME: u32 = 0x30;
+const DATA: u32 = 0x80;
+const REPARSE_POINT: u32 = 0xc0;
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "MFT read cancelled");
+    Ok(())
+}
+
+// All on-disk and FSCTL data is little-endian and potentially unaligned.
+fn field<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N]> {
+    bytes
+        .get(offset..)
+        .and_then(<[u8]>::first_chunk)
+        .copied()
+        .context("Truncated NTFS metadata field")
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> Result<u16> {
+    Ok(u16::from_le_bytes(field(bytes, offset)?))
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(field(bytes, offset)?))
+}
+
+fn i64_at(bytes: &[u8], offset: usize) -> Result<i64> {
+    Ok(i64::from_le_bytes(field(bytes, offset)?))
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    sector_size: usize,
+    record_size: usize,
+    cluster_size: i64,
+    clusters: i64,
+    mft_len: i64,
+    mft_start: i64,
+}
+
+impl Geometry {
+    fn parse(data: &[u8]) -> Result<Self> {
+        // NTFS_VOLUME_DATA_BUFFER. Prove cluster-to-byte conversions fit in
+        // signed file offsets before trusting any mapping pairs from the disk.
+        ensure!(data.len() == 96, "Incomplete NTFS volume information");
+        let clusters = i64_at(data, 16)?;
+        let sector = u32_at(data, 40)?;
+        let cluster = u32_at(data, 44)?;
+        let record = u32_at(data, 48)?;
+        let mft_len = i64_at(data, 56)?;
+        let mft_start = i64_at(data, 64)?;
+        ensure!(
+            sector.is_power_of_two()
+                && (512..=65536).contains(&sector)
+                && cluster.is_power_of_two()
+                && (sector..=2 << 20).contains(&cluster)
+                && record.is_power_of_two()
+                && (512..=65536).contains(&record),
+            "Invalid NTFS sector, cluster or record size"
+        );
+        let cluster_size = i64::from(cluster);
+        let record_size = i64::from(record);
+        ensure!(
+            (1..clusters).contains(&mft_start)
+                && clusters
+                    .checked_mul(cluster_size)
+                    .is_some_and(|size| mft_len <= size)
+                && mft_len >= 6 * record_size
+                && mft_len % record_size == 0
+                && mft_len / record_size - 1 <= ID_MASK,
+            "Invalid NTFS volume geometry"
+        );
+        Ok(Self {
+            sector_size: sector as usize,
+            record_size: record as usize,
+            cluster_size,
+            clusters,
+            mft_len,
+            mft_start,
+        })
+    }
+}
