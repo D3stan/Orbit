@@ -46,6 +46,8 @@ Standard scans skip junction targets and count one path per known NTFS file ID. 
 
 Orbit stores names, paths, sizes and timestamps in one unencrypted SQLite database per scanned root under `%LOCALAPPDATA%\Orbit\v2\Indexes`. File contents are excluded. Keep the directory private. Other software running as you or as administrator can read it. Orbit keeps v1 indexes and history separate and leaves them in place.
 
+**Upgrading from an earlier v2 preview:** Once this build saves a scan, older previews cannot update that root’s index. Use the new build for future scans. Fast scans now record directory identities, so replacing a folder at the same path can appear as a removal and an addition in history.
+
 The default store requires private permissions on a fixed local NTFS drive. To use another location, set `ORBIT_V2_INDEX_DIR` to an absolute, dedicated directory before starting each v2 program, including the MCP server. You manage permissions on Standard scan overrides. For Fast, the override must already exist and pass the same privacy checks as the default store. Orbit rejects links, shared permissions or unrelated files there. It leaves existing permissions unchanged. Fast scans can require more memory because SQLite keeps temporary sorts in memory.
 
 ### Optional MCP access
