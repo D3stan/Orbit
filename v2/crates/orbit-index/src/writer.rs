@@ -133,7 +133,15 @@ pub fn update(
     write(db, cancel, |tx| {
         let before = checkpoint(tx)?.context("Missing NTFS checkpoint")?;
         validate_interval(before, cursor)?;
-        let volume: String = tx.query_row("SELECT root FROM meta", [], |r| r.get(0))?;
+        let volume: String = tx
+            .query_row(
+                "SELECT root FROM meta WHERE EXISTS(
+                SELECT 1 FROM nodes WHERE id=5 AND dir=1 AND parent=0
+            )",
+                [],
+                |r| r.get(0),
+            )
+            .context("Missing root directory")?;
         let affected = tree::apply(tx, changed, deleted, Vec::new(), cancel)?;
         let scanned = now()?;
         let day = scanned / 86400;

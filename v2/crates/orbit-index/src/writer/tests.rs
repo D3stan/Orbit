@@ -366,3 +366,92 @@ fn failed_replay_never_publishes_an_intermediate_baseline() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn interrupts_sqlite_and_detaches_the_hook_before_returning() -> Result<()> {
+    const WORK: &str =
+        "WITH RECURSIVE ns(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ns WHERE n<5000)
+                         SELECT count(*) FROM ns";
+    let mut db = seed()?;
+    let cancel = AtomicBool::new(false);
+    let result = write(&mut db, &cancel, |tx| {
+        tx.execute("DELETE FROM nodes", [])?;
+        cancel.store(true, Ordering::Relaxed);
+        let error = tx.query_row(WORK, [], |r| r.get::<_, i64>(0)).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        Ok(())
+    });
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert!(db.is_autocommit());
+    assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+    assert_eq!(db.query_row(WORK, [], |r| r.get::<_, i64>(0))?, 5000);
+    Ok(())
+}
+
+#[test]
+fn deep_and_wide_streams_use_iterative_rollup_and_targeted_updates() -> Result<()> {
+    const LEAF: i64 = 4096;
+    const COUNT: i64 = 16_384;
+    let mut db = Connection::open_in_memory()?;
+    replace(&mut db, r"Z:\Synthetic", Some(CURSOR), &RUN, |emit| {
+        for i in 0..COUNT {
+            emit(file(10_000 + i, LEAF, 1))?;
+        }
+        for i in (ROOT + 1..=LEAF).rev() {
+            emit(dir(i, i - 1, "d"))?;
+        }
+        emit(dir(5000, ROOT, "untouched"))?;
+        emit(file(5001, 5000, MIB))?;
+        emit(dir(ROOT, 0, "Synthetic"))?;
+        Ok(0)
+    })?;
+    assert_eq!(totals(&db, LEAF)?, (COUNT, COUNT * 4096, 123, COUNT));
+    assert_eq!(path(&db, 5000)?.as_deref(), Some(r"Z:\Synthetic\untouched"));
+    db.execute_batch(
+        "CREATE TRIGGER untouched_tree BEFORE UPDATE ON nodes WHEN old.id=5000
+                      BEGIN SELECT raise(ABORT,'updated an unrelated directory'); END;
+                      CREATE TRIGGER untouched_history BEFORE DELETE ON history WHEN old.id=5000
+                      BEGIN SELECT raise(ABORT,'rewrote unrelated history'); END;",
+    )?;
+    update(&mut db, &[file(10_000, LEAF, 4)], &[], NEXT, &RUN)?;
+    assert_eq!(
+        totals(&db, ROOT)?,
+        (MIB + COUNT + 3, (COUNT + 1) * 4096, 123, COUNT + 1)
+    );
+    assert_eq!(
+        totals(&db, ROOT + 1)?,
+        (COUNT + 3, COUNT * 4096, 123, COUNT)
+    );
+    Ok(())
+}
+
+#[test]
+fn handles_repeated_renames_and_record_reuse() -> Result<()> {
+    let mut db = seed()?;
+    update(
+        &mut db,
+        &[dir(10, ROOT, "A"), dir(10, ROOT, "a")],
+        &[],
+        NEXT,
+        &RUN,
+    )?;
+    assert_eq!(path(&db, 12)?.as_deref(), Some(r"Z:\a\nested"));
+    // Convert one directory to a file after removing its last child, then
+    // reuse that file's ID as a directory with a different child.
+    update(&mut db, &[file(12, 10, 10)], &[20], NEXT, &RUN)?;
+    assert_eq!(path(&db, 12)?, None);
+    assert_eq!(totals(&db, ROOT)?, (19, 8192, 123, 2));
+    update(
+        &mut db,
+        &[file(21, 12, MIB), dir(12, 10, "again")],
+        &[],
+        NEXT,
+        &RUN,
+    )?;
+    assert_eq!(path(&db, 12)?.as_deref(), Some(r"Z:\a\again"));
+    assert_eq!(totals(&db, ROOT)?, (MIB + 9, 8192, 123, 2));
+    Ok(())
+}

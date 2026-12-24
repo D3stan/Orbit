@@ -117,9 +117,9 @@ impl Tree {
             self.0.get(&ROOT).is_some_and(|f| f.parent == Some(0)),
             "Missing root directory"
         );
-        let mut store = db.prepare(STORE)?;
+        let mut order = self.bottom_up(cancel)?;
         let mut incomplete = Vec::new();
-        for id in self.bottom_up(cancel)? {
+        for &id in &order {
             check(cancel)?;
             let folder = &self.0[&id];
             let Some(parent) = folder.parent else {
@@ -134,12 +134,26 @@ impl Tree {
                     .totals
                     .add(t)?;
             }
+        }
+
+        // Leaf order follows the hash table and scatters writes throughout a
+        // large database. Reuse the queue to visit SQLite pages in rowid order.
+        order.sort_unstable();
+        let mut store = db.prepare(STORE)?;
+        for id in order {
+            check(cancel)?;
+            let folder = &self.0[&id];
+            if folder.parent.is_none() {
+                continue;
+            }
+            let t = folder.totals;
             store.execute(params![t.bytes, t.disk, t.latest, t.files, id])?;
         }
         Ok(incomplete)
     }
 }
 
+#[derive(Default)]
 pub(super) struct Affected {
     pub order: Vec<i64>,
     pub removed: Vec<i64>,
@@ -155,11 +169,15 @@ pub(super) fn apply(
     incomplete: Vec<i64>,
     cancel: &AtomicBool,
 ) -> Result<Affected> {
+    if changed.is_empty() && deleted.is_empty() && incomplete.is_empty() {
+        return Ok(Affected::default());
+    }
     let mut seeds: HashSet<i64> = incomplete.into_iter().collect();
     let mut moved = HashSet::new();
-    let mut old = db.prepare(
-        "SELECT parent,dir,CASE WHEN dir=1 AND bytes>=1048576 THEN name END FROM nodes WHERE id=?1",
-    )?;
+    // Repeated journal entries for the same directory temporarily reset its
+    // totals. Compare names even when its intermediate size is below 1 MiB.
+    let mut old =
+        db.prepare("SELECT parent,CASE WHEN dir=1 THEN name END FROM nodes WHERE id=?1")?;
     let mut remove = db.prepare("DELETE FROM nodes WHERE id=?1")?;
     let mut insert = db.prepare(&format!("INSERT OR REPLACE {NODE_VALUES}"))?;
     let deletes = deleted.iter().map(|&id| (id, None));
@@ -170,25 +188,18 @@ pub(super) fn apply(
             id != ROOT || current.is_some(),
             "Cannot delete the root directory"
         );
-        if let Some((parent, dir, name)) = old
+        if let Some((parent, name)) = old
             .query_row([id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, bool>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
             })
             .optional()?
         {
             if id != ROOT {
                 seeds.insert(parent);
             }
-            if dir {
+            if let Some(name) = name {
                 seeds.insert(id);
-                // Only an already qualifying directory can have untouched
-                // descendants whose saved paths also need to be rewritten.
-                if let Some(name) = name
-                    && id != ROOT
+                if id != ROOT
                     && current
                         .is_none_or(|e| !e.is_directory || e.parent_id != parent || e.name != name)
                 {

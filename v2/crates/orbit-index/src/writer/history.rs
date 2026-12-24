@@ -35,6 +35,9 @@ pub(super) fn refresh(
     affected: Affected,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    if affected.order.is_empty() && affected.removed.is_empty() {
+        return Ok(());
+    }
     let path = root_path(volume);
     let mut remove = db.prepare("DELETE FROM history WHERE day=?1 AND id=?2")?;
     for id in affected.removed {
