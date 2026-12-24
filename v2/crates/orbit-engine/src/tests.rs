@@ -42,6 +42,7 @@ struct Mock {
     reread_race: bool,
     dirty: Vec<i64>,
     slots: Option<Vec<JournalSlot>>,
+    tail: Option<Vec<JournalSlot>>,
     changes: Vec<NtfsEntry>,
     disconnected: bool,
     journal_transport_failed: bool,
@@ -62,6 +63,11 @@ impl Reader for Mock {
         }
         if let Some(reason) = &self.churn {
             return Err((*reason).into());
+        }
+        if self.windows.len().is_multiple_of(2)
+            && let Some(tail) = &self.tail
+        {
+            return Ok(tail.clone());
         }
         if let Some(slots) = &self.slots {
             return Ok(slots.clone());
@@ -385,6 +391,52 @@ fn unresolved_reuse_estimates_only_the_original_tree_and_never_replaces_a_scan()
             assert_eq!(catalog::get(&db, 43)?.bytes, 10);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn interference_on_an_unrelated_directory_cannot_become_reuse_churn() -> Result<()> {
+    // The reused slot is consistently absent. Only the unrelated directory
+    // changes during every individual reread, including on the second pass.
+    let transient = JournalSlot {
+        id: 45,
+        first: 1,
+        last: 2,
+        directory: true,
+        last_directory: Some(true),
+        reused: true,
+        deleted: true,
+        structural: true,
+        ..Default::default()
+    };
+    let other = JournalSlot {
+        id: 46,
+        first: 1,
+        last: 1,
+        directory: true,
+        last_directory: Some(true),
+        structural: true,
+        ..Default::default()
+    };
+    let mut folder = record(46, 0);
+    folder.entry.is_directory = true;
+    let mut db = Connection::open_in_memory()?;
+    let mut reader = Mock {
+        cursors: (10..=20).map(at).collect(),
+        dirty: vec![45, 46],
+        slots: Some(vec![transient, other]),
+        tail: Some(vec![other]),
+        changes: vec![folder],
+        ..Mock::default()
+    };
+    assert!(
+        run(&mut db, &mut reader, false)
+            .unwrap_err()
+            .is::<TreeChanged>()
+    );
+    assert_eq!(reader.reads, 2);
+    assert_eq!(reader.windows.len(), 12);
+    assert!(catalog::summary(&db).is_err());
     Ok(())
 }
 
