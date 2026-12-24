@@ -3,7 +3,7 @@
 
 use crate::storage;
 use anyhow::{Context, Result, ensure};
-use orbit_core::{Item, ROOT, Search, Summary};
+use orbit_core::{Change, Comparison, Item, ROOT, Search, Summary};
 use rusqlite::{Connection, OptionalExtension, Row, Statement, ToSql};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -199,6 +199,68 @@ pub fn tree(db: &Connection, parent: i64, depth: usize, budget: usize) -> Result
         }
     }
     Ok(items)
+}
+
+/// Compare the latest snapshot to the closest earlier snapshot to the requested
+/// date. Absent folders count as zero, including those below the size threshold.
+pub fn growth(db: &Connection, days: i64, limit: usize) -> Result<Comparison> {
+    let tx = db.unchecked_transaction()?;
+    let mut result = Comparison {
+        baseline_day: 0,
+        current_day: 0,
+        changes: Vec::new(),
+    };
+    let Some(current) = tx.query_row("SELECT max(day) FROM history", [], |row| {
+        row.get::<_, Option<i64>>(0)
+    })?
+    else {
+        return Ok(result);
+    };
+    result.current_day = current;
+    // Two seeks in the (day,id) primary key; prefer the older day on a tie.
+    let target = current.saturating_sub(days.max(1));
+    let candidates = tx.query_row(
+        "SELECT (SELECT max(day) FROM history WHERE day<=?1 AND day<?2),
+                (SELECT min(day) FROM history WHERE day>?1 AND day<?2)",
+        [target, current],
+        |row| Ok([row.get::<_, Option<i64>>(0)?, row.get(1)?]),
+    )?;
+    let Some(baseline) = candidates
+        .into_iter()
+        .flatten()
+        .min_by_key(|day| day.abs_diff(target))
+    else {
+        return Ok(result);
+    };
+    result.baseline_day = baseline;
+    if limit == 0 {
+        return Ok(result);
+    }
+
+    // Join on both identity and path. Moves and replacement records appear as
+    // separate removals and additions, even if their sizes are unchanged.
+    let mut stmt = tx.prepare(
+        "WITH changes(id,path,previous,current) AS (
+             SELECT n.id,n.path,coalesce(o.bytes,0),n.bytes FROM history n
+             LEFT JOIN history o ON o.day=?1 AND o.id=n.id AND o.path=n.path WHERE n.day=?2
+             UNION ALL
+             SELECT o.id,o.path,o.bytes,0 FROM history o WHERE o.day=?1 AND NOT EXISTS (
+                 SELECT 1 FROM history n WHERE n.day=?2 AND n.id=o.id AND n.path=o.path
+             )
+         )
+         SELECT path,previous,current,current-previous AS delta FROM changes
+         WHERE previous<>current ORDER BY abs(current-previous) DESC,path,id LIMIT ?3",
+    )?;
+    let mut rows = stmt.query((baseline, current, limit.min(i64::MAX as usize)))?;
+    while let Some(row) = rows.next()? {
+        result.changes.push(Change {
+            path: row.get(0)?,
+            previous: row.get(1)?,
+            current: row.get(2)?,
+            delta: row.get(3)?,
+        });
+    }
+    Ok(result)
 }
 
 struct Paths<'db> {

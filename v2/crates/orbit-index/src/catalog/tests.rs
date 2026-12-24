@@ -183,3 +183,79 @@ fn tree_is_flat_parent_first_and_bounded() -> Result<()> {
     assert_eq!(ids(10, usize::MAX, 1)?, ["11"]);
     Ok(())
 }
+
+#[test]
+fn sparse_history_brackets_target_and_compares_id_and_path() -> Result<()> {
+    let db = index()?;
+    let mut empty = Comparison {
+        baseline_day: 0,
+        current_day: 0,
+        changes: Vec::new(),
+    };
+    assert_eq!(growth(&db, 7, 100)?, empty);
+    db.execute_batch(
+        "INSERT INTO history VALUES
+        (30,5,'root',100), (30,10,'up',55), (30,11,'down',5),
+        (30,12,'new',7), (30,14,'replaced',6), (30,16,'added',3);",
+    )?;
+    empty.current_day = 30;
+    assert_eq!(growth(&db, 7, 100)?, empty);
+    db.execute_batch(
+        "INSERT INTO history VALUES
+        (22,5,'root',100), (22,10,'up',47), (22,11,'down',14),
+        (22,12,'old',7), (22,13,'replaced',6), (22,15,'removed',4),
+        (24,5,'root',90), (10,5,'root',80);",
+    )?;
+    empty.baseline_day = 22;
+    assert_eq!(growth(&db, 7, 0)?, empty);
+    let all = growth(&db, 7, usize::MAX)?;
+    assert_eq!(all.baseline_day, 22);
+    assert_eq!(all.current_day, 30);
+    assert_eq!(
+        all.changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.previous, c.current, c.delta))
+            .collect::<Vec<_>>(),
+        [
+            ("down", 14, 5, -9),
+            ("up", 47, 55, 8),
+            ("new", 0, 7, 7),
+            ("old", 7, 0, -7),
+            ("replaced", 6, 0, -6),
+            ("replaced", 0, 6, 6),
+            ("removed", 4, 0, -4),
+            ("added", 0, 3, 3),
+        ]
+    );
+    assert_eq!(growth(&db, 8, 2)?.changes, all.changes[..2]);
+    assert_eq!(growth(&db, 0, 1)?.baseline_day, 24);
+    assert_eq!(growth(&db, i64::MAX, 1)?.baseline_day, 10);
+    Ok(())
+}
+
+#[test]
+fn wal_refresh_does_not_mix_root_and_ancestors() -> Result<()> {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = tmp.path().join("fixture.sqlite");
+    let writer = Connection::open(&path)?;
+    writer.execute_batch("PRAGMA journal_mode=WAL;")?;
+    fixture(&writer)?;
+    let reader = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    {
+        let tx = reader.unchecked_transaction()?;
+        let mut paths = Paths::new(&tx)?;
+        writer.execute_batch(
+            r"BEGIN;
+            UPDATE meta SET root='Z:\New';
+            UPDATE nodes SET name='beta' WHERE id=10;
+            COMMIT;",
+        )?;
+        assert_eq!(paths.directory(11)?, r"Z:\alpha\東京");
+    }
+    assert_eq!(get(&reader, 11)?.path, r"Z:\New\beta\東京");
+    assert_eq!(search(&reader, &Search::default())?.len(), 5);
+    assert_eq!(tree(&reader, ROOT, 3, 30)?.len(), 5);
+    assert!(growth(&reader, 7, 30)?.changes.is_empty());
+    assert!(reader.is_autocommit());
+    Ok(())
+}
