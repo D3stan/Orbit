@@ -74,9 +74,11 @@ function Write-McpExample([string] $Path, [string] $AppDirectory) {
 
 $oldPath = $env:PATH
 $oldTargetDir = $env:CARGO_TARGET_DIR
+$oldReaderHash = $env:ORBIT_READER_SHA256
 try {
     $env:PATH = "$cargoBin;$oldPath"
     $env:CARGO_TARGET_DIR = Join-Path $v2 'target'
+    $env:ORBIT_READER_SHA256 = $null
     if ($env:CARGO_BUILD_TARGET) {
         throw 'Unset CARGO_BUILD_TARGET so Cargo writes native binaries to v2\target\release.'
     }
@@ -96,12 +98,20 @@ try {
     try {
         & $cargo build --locked --release --workspace --features orbit-desktop/custom-protocol
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)." }
+
+        # Bind the desktop to the exact reader produced with workspace features.
+        $readerPath = Join-Path $release 'orbit-reader.exe'
+        $readerHash = (Get-FileHash -LiteralPath $readerPath -Algorithm SHA256).Hash
+        $env:ORBIT_READER_SHA256 = $readerHash
+        & $cargo build -p orbit-desktop --release --locked --features custom-protocol
+        if ($LASTEXITCODE -ne 0) { throw "Paired desktop build failed (exit $LASTEXITCODE)." }
     }
     finally { Pop-Location }
 }
 finally {
     $env:PATH = $oldPath
     $env:CARGO_TARGET_DIR = $oldTargetDir
+    $env:ORBIT_READER_SHA256 = $oldReaderHash
 }
 
 # Only this build's files belong in the archive, even when republishing.
@@ -112,6 +122,10 @@ try {
         $source = Join-Path $release $name
         Assert-X64Executable $source
         [IO.File]::Copy($source, (Join-Path $stage $name))
+    }
+    $stagedReader = Join-Path $stage 'orbit-reader.exe'
+    if ((Get-FileHash -LiteralPath $stagedReader -Algorithm SHA256).Hash -ne $readerHash) {
+        throw 'The staged orbit-reader.exe does not match the desktop build. Publish again.'
     }
     $readme = Join-Path $v2 'README.md'
     if ([IO.File]::Exists($readme)) { [IO.File]::Copy($readme, (Join-Path $stage 'README.md')) }
