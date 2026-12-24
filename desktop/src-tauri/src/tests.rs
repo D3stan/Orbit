@@ -63,7 +63,7 @@ fn desktop_commands_on_private_fixture() -> Result<()> {
                 "--nocapture",
             ])
             .env(CHILD, temp.path())
-            .env("ORBIT_V2_INDEX_DIR", temp.path().join("index"))
+            .env("ORBIT_STORE_DIR", temp.path().join("index"))
             .status()?;
         assert!(child.success() && temp.path().join("index").is_dir());
         return Ok(());

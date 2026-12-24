@@ -7,13 +7,13 @@ import { api, type MapMode, type McpSetup, type Summary } from './api';
 import { date, Dialog, isDrive, message } from './presentation';
 import './Settings.css';
 
-const displayKey = 'orbit.v2.display';
+const displayKey = 'orbit.display';
 const initialLayout = { left: true, right: true, split: 56 };
 type Layout = typeof initialLayout;
 
 function readDisplay() {
   try {
-    const saved = JSON.parse(localStorage.getItem(displayKey) ?? '{}');
+    const saved = JSON.parse(localStorage.getItem(displayKey) ?? localStorage.getItem('orbit.v2.display') ?? '{}');
     const layout = saved.remember === true ? saved.layout : undefined;
     return {
       defaultMap: saved.defaultMap === 'treemap' ? 'treemap' : 'sunburst',
@@ -97,7 +97,7 @@ function Guide({ onClose, onSetup }: { onClose: () => void; onSetup: () => void 
   </>;
 }
 
-type Client = 'OpenCode v2' | 'Generic MCP';
+type Client = 'OpenCode' | 'Generic MCP';
 
 function configuration(client: Client, setup: McpSetup, selected: Summary[], consent: boolean) {
   const args = selected.flatMap(scan => ['--share', scan.volume]);
@@ -105,8 +105,8 @@ function configuration(client: Client, setup: McpSetup, selected: Summary[], con
     if (!consent) return '';
     args.push('--include-elevated');
   }
-  const env = setup.indexDir ? { ORBIT_V2_INDEX_DIR: setup.indexDir } : undefined;
-  const config = client === 'OpenCode v2'
+  const env = setup.indexDir ? { ORBIT_STORE_DIR: setup.indexDir } : undefined;
+  const config = client === 'OpenCode'
     ? { $schema: 'https://opencode.ai/config.json', mcp: { servers: { orbit: { type: 'local', protocol: 'legacy', command: [setup.executable, ...args], environment: env } } } }
     : { mcpServers: { orbit: { command: setup.executable, args, env } } };
   return JSON.stringify(config, null, 2);
@@ -141,7 +141,7 @@ function McpWizard({ scans }: { scans: Summary[] }) {
   const [roots, setRoots] = useState<string[]>([]);
   const [consent, setConsent] = useState(false);
   const [preview, setPreview] = useState(false);
-  const [client, setClient] = useState<Client>('OpenCode v2');
+  const [client, setClient] = useState<Client>('OpenCode');
   const heading = useRef<HTMLHeadingElement>(null);
   const selected = scans.filter(scan => !scan.estimated && roots.includes(scan.volume));
   const fast = selected.some(scan => scan.journal);
@@ -169,18 +169,18 @@ function McpWizard({ scans }: { scans: Summary[] }) {
     return <>
       <h3 ref={heading} tabIndex={-1}>2. Configure your client</h3>
       <div className="client-choices" role="group" aria-label="MCP client">
-        {(['OpenCode v2', 'Generic MCP'] as const).map(name => <button key={name} aria-pressed={name === client}
+        {(['OpenCode', 'Generic MCP'] as const).map(name => <button key={name} aria-pressed={name === client}
           onClick={() => setClient(name)}>{name}</button>)}
       </div>
       <div>
-        <p>Merge <code>orbit</code> into {client === 'OpenCode v2' ? <><code>mcp.servers</code> in <code>opencode.json</code></> : <><code>mcpServers</code> in your client’s JSON settings</>}. Keep your other servers. If starting with an empty file, paste the full JSON.</p>
+        <p>Merge <code>orbit</code> into {client === 'OpenCode' ? <><code>mcp.servers</code> in <code>opencode.json</code></> : <><code>mcpServers</code> in your client’s JSON settings</>}. Keep your other servers. If starting with an empty file, paste the full JSON.</p>
         {fast && <p className="fast-warning">Fast access includes future elevated replacements for every selected location.</p>}
       </div>
       <ConfigPreview key={json} json={json} />
       <div>
         <strong>Save the configuration and ask your agent</strong>
         <p className="agent-prompt">Use Orbit’s orbit_volumes tool to list the scans you can access.</p>
-        <p>{selected.length ? 'Check that only the selected locations appear.' : 'With no locations selected, expect an empty list.'} To revoke access, remove the Orbit entry. {client === 'OpenCode v2' ? <>OpenCode reloads settings on save. Check the connection with <code>opencode mcp list</code>.</> : 'Reload your client’s configuration after changes.'}</p>
+        <p>{selected.length ? 'Check that only the selected locations appear.' : 'With no locations selected, expect an empty list.'} To revoke access, remove the Orbit entry. {client === 'OpenCode' ? <>OpenCode reloads settings on save. Check the connection with <code>opencode mcp list</code>.</> : 'Reload your client’s configuration after changes.'}</p>
       </div>
       <div className="settings-actions"><button className="action" onClick={() => setPreview(false)}><ChevronLeft size={15} />Back to scans</button></div>
     </>;

@@ -78,9 +78,7 @@ fn describe_mcp(host: &Path, index_dir: Option<std::path::PathBuf>) -> Result<Mc
 #[tauri::command]
 async fn mcp_setup() -> Reply<McpSetup> {
     blocking(|| {
-        let index_dir = std::env::var_os("ORBIT_V2_INDEX_DIR")
-            .map(|_| storage::location())
-            .transpose()?;
+        let index_dir = storage::index_override()?;
         describe_mcp(&std::env::current_exe()?, index_dir)
     })
     .await
@@ -271,7 +269,7 @@ fn main() {
     }
     if let Err(error) = orbit_reader::require_unprivileged() {
         rfd::MessageDialog::new()
-            .set_title("Orbit v2")
+            .set_title("Orbit")
             .set_description(error.to_string())
             .set_level(rfd::MessageLevel::Error)
             .show();

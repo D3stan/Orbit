@@ -56,7 +56,7 @@ test('MCP setup reports executable availability and the optional index override'
   globalThis.window = {};
   t.after(() => { delete globalThis.window; });
   const now = Date.UTC(2026, 3, 21, 13, 30);
-  const executable = 'C:\\Orbit v2\\orbit-mcp.exe';
+  const executable = 'C:\\Orbit Tools\\orbit-mcp.exe';
   const indexDir = 'O:\\Custom index\\Orbit';
   for (const options of [{}, { indexDir }, { mcpAvailable: false }]) {
     installBridge({ indexed: false, now, ...options });
