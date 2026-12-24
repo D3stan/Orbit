@@ -1,6 +1,13 @@
 # Orbit for Windows
 
-Orbit is a WPF disk usage explorer inspired by [Radix, the original macOS project](https://github.com/colinvkim/Radix). It maps local drives and folders, searches indexed names, and compares folder sizes over time. **Orbit does not delete user files.** The review list saves selections for the current session only.
+Orbit is a Windows disk usage explorer inspired by [Radix for macOS](https://github.com/colinvkim/Radix). It maps local drives and folders, searches indexed names, and compares folder sizes over time. **Orbit does not delete user files.** The review list saves selections for the current session only.
+
+| Version | Start here | Requirements |
+| --- | --- | --- |
+| [v2 preview](v2/README.md) · Rust, Tauri and React | `dist\Orbit-v2\orbit-desktop.exe` or `dist\Orbit-v2.zip` | Windows x64, WebView2 Runtime |
+| v1 · C# and WPF | `dist\Orbit\Orbit.exe` or `dist\Orbit.zip` | Windows x64, .NET 9 Desktop Runtime |
+
+The two versions have separate indexes, history and MCP settings. The v1 source is tagged `orbit-v1`. For the unsigned v2 preview, start with a Standard scan as a regular user. See the [v2 instructions](v2/README.md) for permissions, usage, building and testing. The rest of this page covers **v1**.
 
 ## Run and scan
 
