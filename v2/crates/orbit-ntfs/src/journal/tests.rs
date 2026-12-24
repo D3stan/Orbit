@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::VecDeque;
 
-use super::{parse::State, *};
+use super::*;
 
 const SERIAL: u64 = 0xabcd_1234_5678_90ef;
 const JOURNAL_ID: u64 = 0xfedc_ba98_7654_3210;
@@ -281,4 +281,159 @@ fn stops_before_collecting_the_100001st_distinct_slot() {
     );
     assert_eq!(ids.len(), 100_000);
     assert!(!ids.contains(&100_000));
+}
+
+#[test]
+fn rejects_bad_drives_and_checks_preconditions_before_open() {
+    for drive in ["", "1:", "C", "C:/", "X:\\folder", r"\\.\C:", "é:", "C:\0"] {
+        assert!(
+            capture(drive)
+                .unwrap_err()
+                .to_string()
+                .contains("drive letter")
+        );
+    }
+    let cancelled = AtomicBool::new(true);
+    let err = changed("", cursor(0), cursor(0), &cancelled).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    let err = changed("", cursor(0), cursor(MAX_INTERVAL + 1), &RUNNING).unwrap_err();
+    assert!(err.to_string().contains("256 MiB"));
+}
+
+#[derive(Default)]
+struct Script<'a> {
+    responses: VecDeque<(u32, Vec<u8>)>,
+    reads: Vec<Vec<u8>>,
+    cancel_on_read: Option<&'a AtomicBool>,
+}
+
+impl Script<'_> {
+    fn query(&mut self, serial: u64, journal: &[u8]) {
+        let mut volume = vec![0; 96];
+        volume[..8].copy_from_slice(&serial.to_le_bytes());
+        self.responses
+            .push_back((FSCTL_GET_NTFS_VOLUME_DATA, volume));
+        self.responses
+            .push_back((FSCTL_QUERY_USN_JOURNAL, journal.to_vec()));
+    }
+
+    fn page(&mut self, next: i64, usn: i64, slot: u64) {
+        let data = page(next, &[named(2, usn, slot, 1, "file")]);
+        self.responses.push_back((FSCTL_READ_USN_JOURNAL, data));
+    }
+}
+
+impl Device for Script<'_> {
+    fn control<'a>(&mut self, code: u32, input: &[u8], output: &'a mut [u8]) -> Result<&'a [u8]> {
+        let (expected, response) = self
+            .responses
+            .pop_front()
+            .expect("unexpected journal request");
+        assert_eq!(code, expected);
+        if code == FSCTL_READ_USN_JOURNAL {
+            assert_eq!(output.len(), 256 * 1024);
+            self.reads.push(input.to_vec());
+            if let Some(cancel) = self.cancel_on_read {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        } else {
+            assert!(input.is_empty());
+        }
+        if response.is_empty() {
+            anyhow::bail!("Simulated journal I/O failure");
+        }
+        output[..response.len()].copy_from_slice(&response);
+        Ok(&output[..response.len()])
+    }
+}
+
+#[test]
+fn sends_nonblocking_legacy_and_versioned_reads_and_follows_continuation() {
+    let state = state_data(0, 0, 2, 4);
+    for len in [56, 80] {
+        let mut volume = Script::default();
+        volume.query(SERIAL, &state[..len]);
+        volume.page(256, 100, 42);
+        volume.page(600, 256, 7);
+        volume.query(SERIAL, &state[..len]);
+        let ids = collect(&mut volume, cursor(100), cursor(500), &RUNNING).unwrap();
+        assert_eq!(ids, [7, 42]);
+        assert!(volume.responses.is_empty());
+        assert_eq!(volume.reads.len(), 2);
+        for (request, start) in volume.reads.iter().zip([100_i64, 256]) {
+            assert_eq!(request.len(), if len == 56 { 40 } else { 48 });
+            assert_eq!(&request[..8], &start.to_le_bytes());
+            assert_eq!(&request[8..12], &[0xff; 4]);
+            assert_eq!(&request[12..32], &[0; 20]);
+            assert_eq!(&request[32..40], &JOURNAL_ID.to_le_bytes());
+            if len == 80 {
+                assert_eq!(&request[40..], &[2, 0, 4, 0, 0, 0, 0, 0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn even_empty_intervals_require_a_retained_checkpoint_on_the_same_volume() {
+    let mut volume = Script::default();
+    let state = state_data(100, 0, 2, 4);
+    volume.query(SERIAL, &state);
+    volume.query(SERIAL, &state);
+    volume.query(1, &state);
+    let read = |v: &mut Script, usn| collect(v, cursor(usn), cursor(usn), &RUNNING);
+    assert!(read(&mut volume, 100).unwrap().is_empty());
+    assert!(read(&mut volume, 99).is_err());
+    assert!(read(&mut volume, 100).is_err());
+    assert!(volume.reads.is_empty());
+    assert!(volume.responses.is_empty());
+}
+
+#[test]
+fn discards_changes_if_trim_reset_or_replacement_occurs_during_a_read() {
+    let initial = state_data(0, 0, 2, 4);
+    let mut reset = initial;
+    reset[0] ^= 1;
+    for (serial, after) in [
+        (SERIAL, state_data(100, 0, 2, 4)),
+        (SERIAL, reset),
+        (1, initial),
+    ] {
+        let mut volume = Script::default();
+        volume.query(SERIAL, &initial);
+        volume.page(500, 100, 42);
+        volume.query(serial, &after);
+        assert!(collect(&mut volume, cursor(0), cursor(500), &RUNNING).is_err());
+        assert!(volume.responses.is_empty());
+    }
+}
+
+#[test]
+fn detects_truncated_volume_and_cancellation_during_io() {
+    let cancel = AtomicBool::new(false);
+    let mut volume = Script {
+        cancel_on_read: Some(&cancel),
+        ..Script::default()
+    };
+    volume
+        .responses
+        .push_back((FSCTL_GET_NTFS_VOLUME_DATA, vec![0; 95]));
+    assert!(query(&mut volume, &cancel).is_err());
+    volume.query(SERIAL, &state_data(0, 0, 2, 4));
+    volume.page(256, 100, 42);
+    let err = collect(&mut volume, cursor(100), cursor(500), &cancel).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    assert!(volume.responses.is_empty());
+}
+
+#[test]
+fn propagates_device_errors_after_partial_progress() {
+    let mut volume = Script::default();
+    volume.query(SERIAL, &state_data(0, 0, 2, 4));
+    volume.page(256, 100, 42);
+    volume
+        .responses
+        .push_back((FSCTL_READ_USN_JOURNAL, Vec::new()));
+    let err = collect(&mut volume, cursor(100), cursor(500), &RUNNING).unwrap_err();
+    assert_eq!(err.to_string(), "Simulated journal I/O failure");
+    assert_eq!(volume.reads.len(), 2);
 }

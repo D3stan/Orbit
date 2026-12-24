@@ -1,16 +1,41 @@
 //! Read an existing NTFS change journal. A gap or reset requires a fresh MFT scan.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
 use orbit_core::Cursor;
+use windows_sys::Win32::System::Ioctl::{
+    FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
+    NTFS_VOLUME_DATA_BUFFER, READ_USN_JOURNAL_DATA_V0, READ_USN_JOURNAL_DATA_V1,
+    USN_JOURNAL_DATA_V2,
+};
+
+use self::{parse::State, volume::Volume};
 
 mod parse;
 #[cfg(test)]
 mod tests;
+mod volume;
 
 const MAX_INTERVAL: i64 = 256 * 1024 * 1024;
 const MAX_IDS: usize = 100_000;
+
+/// Capture the next USN and its volume and journal identities without creating a journal.
+pub fn capture(drive: &str) -> Result<Cursor> {
+    let mut volume = Volume::open(drive)?;
+    Ok(query(&mut volume, &AtomicBool::new(false))?.current)
+}
+
+/// Return sorted, distinct 48-bit MFT slots changed in `[from.next_usn, to.next_usn)`.
+/// An unavailable interval, more than 256 MiB of journal, or more than 100,000
+/// changed slots fails the entire read so the caller can rebuild the index.
+pub fn changed(drive: &str, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
+    check_cancel(cancel)?;
+    check_interval(from, to)?;
+    let mut volume = Volume::open(drive)?;
+    collect(&mut volume, from, to, cancel)
+}
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Journal read cancelled");
@@ -31,4 +56,69 @@ fn check_interval(from: Cursor, to: Cursor) -> Result<()> {
         "USN interval exceeds 256 MiB"
     );
     Ok(())
+}
+
+// Keep volume access injectable so reset, trim and cancellation races can be tested offline.
+trait Device {
+    fn control<'a>(&mut self, code: u32, input: &[u8], output: &'a mut [u8]) -> Result<&'a [u8]>;
+}
+
+fn query(volume: &mut impl Device, cancel: &AtomicBool) -> Result<State> {
+    check_cancel(cancel)?;
+    let mut ntfs = [0; size_of::<NTFS_VOLUME_DATA_BUFFER>()];
+    let data = volume.control(FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut ntfs)?;
+    ensure!(
+        data.len() == size_of::<NTFS_VOLUME_DATA_BUFFER>(),
+        "Incomplete NTFS volume information"
+    );
+    let serial = u64::from_le_bytes(data[..8].try_into()?);
+
+    check_cancel(cancel)?;
+    let mut journal = [0; size_of::<USN_JOURNAL_DATA_V2>()];
+    let data = volume.control(FSCTL_QUERY_USN_JOURNAL, &[], &mut journal)?;
+    check_cancel(cancel)?;
+    State::parse(data, serial)
+}
+
+fn collect(
+    volume: &mut impl Device,
+    from: Cursor,
+    to: Cursor,
+    cancel: &AtomicBool,
+) -> Result<Vec<i64>> {
+    let state = query(volume, cancel)?;
+    state.validate(from, to)?;
+    if from == to {
+        return Ok(Vec::new());
+    }
+
+    // READ_USN_JOURNAL_DATA_V0/V1: all reasons, including open files, no wait for new data.
+    let mut request = [0; size_of::<READ_USN_JOURNAL_DATA_V1>()];
+    request[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    request[32..40].copy_from_slice(&from.journal_id.to_le_bytes());
+    let request = if let Some((min, max)) = state.versions {
+        request[40..42].copy_from_slice(&min.to_le_bytes());
+        request[42..44].copy_from_slice(&max.to_le_bytes());
+        &mut request[..]
+    } else {
+        &mut request[..size_of::<READ_USN_JOURNAL_DATA_V0>()]
+    };
+
+    let mut ids = HashSet::new();
+    let mut buffer = vec![0; 256 * 1024];
+    let mut start = from.next_usn;
+    while start < to.next_usn {
+        check_cancel(cancel)?;
+        request[..8].copy_from_slice(&start.to_le_bytes());
+        let page = volume.control(FSCTL_READ_USN_JOURNAL, request, &mut buffer)?;
+        check_cancel(cancel)?;
+        start = state.parse_page(page, start, to.next_usn, &mut ids, cancel)?;
+    }
+
+    // StartUsn == 0 means “first available”. A concurrent trim can silently skip records.
+    query(volume, cancel)?.validate(from, to)?;
+    let mut slots: Vec<_> = ids.into_iter().collect();
+    slots.sort_unstable();
+    check_cancel(cancel)?;
+    Ok(slots)
 }

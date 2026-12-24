@@ -85,12 +85,13 @@ impl State {
         );
         let mut floor = start;
         let mut rest = &page[8..];
+        // Legacy READ_USN_JOURNAL_DATA_V0 requests can only return V2 records.
+        let (min, max) = self.versions.unwrap_or((2, 2));
         while !rest.is_empty() {
             check_cancel(cancel)?;
             ensure!(rest.len() >= 8, "Truncated USN record header");
             let length = u32::from_le_bytes(field(rest, 0)?) as usize;
             let major = u16::from_le_bytes(field(rest, 4)?);
-            let (min, max) = self.versions.unwrap_or((2, 2));
             ensure!(
                 (min..=max).contains(&major),
                 "Unexpected USN record version {major}"
