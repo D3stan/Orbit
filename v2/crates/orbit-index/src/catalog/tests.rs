@@ -75,8 +75,10 @@ fn folder_view_preserves_ancestors_and_bounded_map() -> Result<()> {
     assert_eq!(items, [get(&db, 9007199254740993)?]);
     assert!(folder(&db, 12, 5, 1500).is_err());
     assert!(folder(&db, 999, 5, 1500).is_err());
-    db.execute_batch("WITH RECURSIVE chain(n) AS (VALUES(100) UNION ALL SELECT n+1 FROM chain WHERE n<200)
-        INSERT INTO nodes SELECT n,iif(n=100,5,n-1),'part',1,0,0,1,0,10,10,1,1 FROM chain;")?;
+    db.execute_batch(
+        "WITH RECURSIVE chain(n) AS (VALUES(100) UNION ALL SELECT n+1 FROM chain WHERE n<200)
+        INSERT INTO nodes SELECT n,iif(n=100,5,n-1),'part',1,0,0,1,0,10,10,1,1 FROM chain;",
+    )?;
     let (crumbs, items) = folder(&db, 199, 5, 1)?;
     assert_eq!(crumbs.len(), 33);
     assert_eq!(crumbs[0].id, "5");

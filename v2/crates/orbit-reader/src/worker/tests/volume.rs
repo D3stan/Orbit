@@ -81,7 +81,7 @@ fn replacement_during_a_request_withholds_data_and_fallback() -> Result<()> {
             assert!(worker.join().unwrap().is_err());
         }
         let mut metadata = mock();
-        metadata.capture = |_| bail!("journal gone");
+        metadata.capture = |_, _| bail!("journal gone");
         let (mut client, worker) = session_with(metadata, replace_after(2, removed))?;
         assert!(!client.capture().unwrap_err().is::<JournalUnavailable>());
         assert!(client.pipe.is_none());
@@ -111,13 +111,16 @@ fn streaming_stops_before_any_unverified_batch_or_completion() -> Result<()> {
 #[test]
 fn stable_guid_cannot_mask_a_changed_ntfs_serial() -> Result<()> {
     let mut metadata = mock();
-    metadata.capture = |_| {
-        thread_local!(static CALLS: Cell<u64> = const { Cell::new(0) });
-        let call = CALLS.get();
-        CALLS.set(call + 1);
-        Ok(match call {
-            0 => CURSOR,
-            1 => Cursor {
+    metadata.capture = |device, _| {
+        let previous = *device;
+        *device = if previous == DRIVE {
+            "reset"
+        } else {
+            "replaced"
+        };
+        Ok(match previous {
+            DRIVE => CURSOR,
+            "reset" => Cursor {
                 journal_id: 0,
                 ..CURSOR
             },
@@ -158,7 +161,7 @@ fn changed_rejects_an_interval_for_a_different_volume() -> Result<()> {
 #[test]
 fn a_client_only_remap_blocks_the_request() -> Result<()> {
     let mut metadata = mock();
-    metadata.capture = |_| panic!("request crossed remapped client drive");
+    metadata.capture = |_, _| panic!("request crossed remapped client drive");
     let (mut client, worker) = session(metadata)?;
     client.resolve = |_| bail!("volume unavailable");
     let error = client.capture().unwrap_err();

@@ -27,27 +27,31 @@ fn entry(id: i64) -> Entry {
     }
 }
 
-fn mock() -> Metadata {
+type Mock = Metadata<&'static str>;
+
+fn mock() -> Mock {
     Metadata {
-        capture: |drive| {
-            assert_eq!(drive, DRIVE);
+        session: DRIVE,
+        capture: |drive, cancel| {
+            check_cancel(cancel)?;
+            assert_eq!(*drive, DRIVE);
             Ok(CURSOR)
         },
         changed: |drive, from, to, _| {
-            assert_eq!(drive, DRIVE);
+            assert_eq!(*drive, DRIVE);
             assert_eq!(from, CURSOR);
             assert_eq!(to, CURSOR);
             Ok((0..MAX_IDS as i64).collect())
         },
         read: |drive, _, emit| {
-            assert_eq!(drive, DRIVE);
+            assert_eq!(*drive, DRIVE);
             for i in 0..COUNT {
                 emit(entry(i as i64))?;
             }
             Ok(())
         },
         read_many: |drive, ids, _| {
-            assert_eq!(drive, DRIVE);
+            assert_eq!(*drive, DRIVE);
             Ok(ids.iter().copied().take(2).map(entry).collect())
         },
     }
@@ -67,12 +71,12 @@ fn mock_client(server: Pipe) -> Result<Client> {
     })
 }
 
-fn session(metadata: Metadata) -> Result<(Client, thread::JoinHandle<Result<()>>)> {
+fn session(metadata: Mock) -> Result<(Client, thread::JoinHandle<Result<()>>)> {
     session_with(metadata, resolve)
 }
 
 fn session_with(
-    metadata: Metadata,
+    metadata: Mock,
     resolve: impl Fn(u8) -> Result<VolumeGuid> + Send + 'static,
 ) -> Result<(Client, thread::JoinHandle<Result<()>>)> {
     let (server, worker) = test_pair()?;
@@ -150,7 +154,7 @@ fn metadata_round_trips_in_bounded_batches_on_one_connection() -> Result<()> {
 #[test]
 fn journal_failures_allow_same_session_fallback() -> Result<()> {
     let mut metadata = mock();
-    metadata.capture = |_| bail!("private diagnostic");
+    metadata.capture = |_, _| bail!("private diagnostic");
     metadata.changed = |_, _, _, _| Ok(vec![0; MAX_IDS + 1]);
     let (mut client, worker) = session(metadata)?;
     let cancel = AtomicBool::new(false);
@@ -191,8 +195,7 @@ fn invalid_requests_never_reach_a_metadata_provider() -> Result<()> {
     };
     let mut serial = None;
     dispatch(
-        &mock(),
-        DRIVE,
+        &mut mock(),
         &mut serial,
         Packet::Changed(CURSOR, invalid),
         &cancel,
@@ -204,7 +207,7 @@ fn invalid_requests_never_reach_a_metadata_provider() -> Result<()> {
         Packet::Ids(vec![]),
         Packet::Failure,
     ] {
-        assert!(dispatch(&mock(), DRIVE, &mut serial, command, &cancel, &mut sink).is_err());
+        assert!(dispatch(&mut mock(), &mut serial, command, &cancel, &mut sink).is_err());
     }
     assert_eq!(packets, [Packet::JournalUnavailable]);
     Ok(())

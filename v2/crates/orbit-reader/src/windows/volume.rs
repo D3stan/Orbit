@@ -2,8 +2,8 @@ use super::success;
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
 
-/// Only the GUID itself crosses the elevation boundary. Never accept a path
-/// from the command line or use the supplied GUID to open a device.
+/// Only the GUID itself crosses the elevation boundary. The worker opens
+/// the independently resolved local volume after matching this identifier.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct VolumeGuid(String);
 

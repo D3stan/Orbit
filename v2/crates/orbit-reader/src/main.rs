@@ -4,16 +4,19 @@ use std::process::ExitCode;
 
 #[cfg(all(windows, not(test)))]
 fn main() -> ExitCode {
+    use orbit_ntfs::Session;
     use orbit_reader::worker::{Metadata, run};
 
     // Only this executable binds the protocol to the read-only NTFS APIs.
-    let metadata = Metadata {
-        capture: orbit_ntfs::journal::capture,
-        changed: orbit_ntfs::journal::changed,
-        read: orbit_ntfs::mft::read,
-        read_many: orbit_ntfs::mft::read_many,
-    };
-    match run(metadata) {
+    match run(|mount| {
+        Ok(Metadata {
+            session: Session::open_volume(mount)?,
+            capture: Session::capture,
+            changed: Session::changed,
+            read: Session::read,
+            read_many: Session::read_many,
+        })
+    }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

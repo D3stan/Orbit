@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use orbit_core::{Cursor, Entry, Summary, folder};
 use orbit_index::{catalog, storage, writer};
-use orbit_reader::Client;
+use orbit_reader::{Client, JournalUnavailable, require_unprivileged};
 use rusqlite::Connection;
 use std::{
     cell::RefCell,
@@ -26,7 +26,7 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 }
 
 trait Reader {
-    fn capture(&mut self) -> Result<Cursor>;
+    fn capture(&mut self, cancel: &AtomicBool) -> Result<Cursor>;
     fn changed(&mut self, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>>;
     fn read_many(&mut self, ids: &[i64], cancel: &AtomicBool) -> Result<Vec<Entry>>;
     fn read(
@@ -37,8 +37,8 @@ trait Reader {
 }
 
 impl Reader for Client {
-    fn capture(&mut self) -> Result<Cursor> {
-        Client::capture(self)
+    fn capture(&mut self, cancel: &AtomicBool) -> Result<Cursor> {
+        self.capture_cancellable(cancel)
     }
     fn changed(&mut self, from: Cursor, to: Cursor, cancel: &AtomicBool) -> Result<Vec<i64>> {
         Client::changed(self, from, to, cancel)
@@ -55,6 +55,15 @@ impl Reader for Client {
     }
 }
 
+fn validate_session(volume: &str, approved: Option<&str>) -> Result<()> {
+    ensure!(volume.len() == 2, "Fast scans require a drive root");
+    ensure!(
+        approved == Some(volume),
+        "Approve a reader session for this drive before starting a fast scan"
+    );
+    Ok(())
+}
+
 pub fn scan(
     volume: &str,
     fast: bool,
@@ -64,18 +73,13 @@ pub fn scan(
     session: Option<&mut Client>,
 ) -> Result<Summary> {
     check(cancel)?;
+    // Standard indexes can be shared without elevated-index consent. Refuse
+    // inherited administrator privileges before any lock or index is created.
+    require_unprivileged()?;
     let volume = storage::normalize(volume)?;
-    ensure!(
-        !fast || volume.len() == 2,
-        "Fast scans require a drive root"
-    );
-    ensure!(
-        !fast
-            || session
-                .as_ref()
-                .is_some_and(|reader| reader.drive() == volume),
-        "Approve a reader session before starting a fast scan"
-    );
+    if fast {
+        validate_session(&volume, session.as_deref().map(Client::drive))?;
+    }
     let path = if volume.len() == 2 {
         format!("{volume}\\")
     } else {
@@ -127,13 +131,21 @@ impl std::fmt::Display for Rebuild {
 }
 impl std::error::Error for Rebuild {}
 
+fn journal_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<JournalUnavailable>() {
+        error.context(Rebuild)
+    } else {
+        error
+    }
+}
+
 fn delta(
     reader: &mut impl Reader,
     from: Cursor,
     cancel: &AtomicBool,
 ) -> Result<(Vec<Entry>, Vec<i64>, Cursor)> {
     check(cancel)?;
-    let to = reader.capture().context(Rebuild)?;
+    let to = reader.capture(cancel).map_err(journal_error)?;
     ensure!(
         to.serial == from.serial && to.journal_id == from.journal_id,
         Rebuild
@@ -144,7 +156,7 @@ fn delta(
             && to.next_usn - from.next_usn <= MAX_SPAN,
         Rebuild
     );
-    let ids = reader.changed(from, to, cancel).context(Rebuild)?;
+    let ids = reader.changed(from, to, cancel).map_err(journal_error)?;
     ensure!(ids.len() <= MAX_CHANGES, Rebuild);
     check(cancel)?;
     let entries = if ids.is_empty() {
@@ -215,9 +227,13 @@ fn baseline(
     progress: &mut Progress<'_>,
 ) -> Result<()> {
     check(cancel)?;
-    let start = reader.capture().context(
-        "A readable USN journal is required for safe fast scans. Use a standard scan instead.",
-    )?;
+    let start = reader.capture(cancel).map_err(|error| {
+        if error.is::<JournalUnavailable>() {
+            error.context("A readable USN journal is required for safe fast scans. Use a standard scan instead.")
+        } else {
+            error
+        }
+    })?;
     ensure!(start.next_usn >= 0, "Invalid journal cursor");
     let reader = RefCell::new(reader);
     progress("Reading NTFS metadata", 0);

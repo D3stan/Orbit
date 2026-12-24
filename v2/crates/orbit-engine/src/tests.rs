@@ -36,18 +36,21 @@ struct Mock {
     dirty: Vec<i64>,
     changes: Vec<Entry>,
     disconnected: bool,
+    journal_transport_failed: bool,
 }
 
 impl Reader for Mock {
-    fn capture(&mut self) -> Result<Cursor> {
+    fn capture(&mut self, cancel: &AtomicBool) -> Result<Cursor> {
+        check(cancel)?;
         self.cursors.pop_front().context("No journal available")
     }
 
     fn changed(&mut self, from: Cursor, to: Cursor, _: &AtomicBool) -> Result<Vec<i64>> {
         self.windows.push((from.next_usn, to.next_usn));
+        ensure!(!self.journal_transport_failed, "Reader disconnected");
         if self.expired > 0 {
             self.expired -= 1;
-            bail!("Journal trimmed");
+            return Err(JournalUnavailable.into());
         }
         Ok(self.dirty.clone())
     }
@@ -79,6 +82,47 @@ fn seeded() -> Result<Connection> {
     run(&mut db, &mut r, false)?;
     assert_eq!(catalog::summary(&db)?.bytes, 40);
     Ok(db)
+}
+
+#[test]
+fn fast_scans_require_the_exact_approved_drive() {
+    assert!(validate_session("Q:", Some("Q:")).is_ok());
+    assert!(validate_session("Q:", None).is_err());
+    assert!(validate_session("Q:", Some("D:")).is_err());
+    assert!(validate_session(r"Q:\temp", Some("Q:")).is_err());
+}
+
+#[test]
+fn journal_transport_failure_never_retries_or_publishes() -> Result<()> {
+    for force in [false, true] {
+        let mut db = seeded()?;
+        let mut reader = Mock {
+            cursors: [at(20), at(30), at(40), at(50)].into(),
+            journal_transport_failed: true,
+            ..Mock::default()
+        };
+        let err = run(&mut db, &mut reader, force).unwrap_err();
+        assert_eq!(err.to_string(), "Reader disconnected");
+        assert_eq!(reader.reads, usize::from(force));
+        assert_eq!(reader.windows.len(), 1);
+        assert_eq!(writer::checkpoint(&db)?, Some(at(10)));
+    }
+    let mut db = seeded()?;
+    let mut reader = Mock::default();
+    let mut stages = Vec::new();
+    let err = scan_ntfs(
+        &mut db,
+        "Q:",
+        &mut reader,
+        false,
+        &AtomicBool::new(false),
+        &mut |stage, _| stages.push(stage.to_owned()),
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "No journal available");
+    assert_eq!(stages, ["Reading change journal"]);
+    assert_eq!(writer::checkpoint(&db)?, Some(at(10)));
+    Ok(())
 }
 
 #[test]

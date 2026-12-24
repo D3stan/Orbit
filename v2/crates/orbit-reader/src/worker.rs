@@ -20,13 +20,14 @@ use std::{
 
 const IDLE: Duration = Duration::from_secs(600);
 
-type Read = fn(&str, &AtomicBool, &mut dyn FnMut(Entry) -> Result<()>) -> Result<()>;
+type Read<T> = fn(&mut T, &AtomicBool, &mut dyn FnMut(Entry) -> Result<()>) -> Result<()>;
 
-pub struct Metadata {
-    pub capture: fn(&str) -> Result<Cursor>,
-    pub changed: fn(&str, Cursor, Cursor, &AtomicBool) -> Result<Vec<i64>>,
-    pub read: Read,
-    pub read_many: fn(&str, &[i64], &AtomicBool) -> Result<Vec<Entry>>,
+pub struct Metadata<T> {
+    pub session: T,
+    pub capture: fn(&mut T, &AtomicBool) -> Result<Cursor>,
+    pub changed: fn(&mut T, Cursor, Cursor, &AtomicBool) -> Result<Vec<i64>>,
+    pub read: Read<T>,
+    pub read_many: fn(&mut T, &[i64], &AtomicBool) -> Result<Vec<Entry>>,
 }
 
 fn arguments(
@@ -54,18 +55,23 @@ fn arguments(
     Ok((nonce, pid, drive, guid))
 }
 
-pub fn run(metadata: Metadata) -> Result<()> {
+pub fn run<T>(open: impl FnOnce(&str) -> Result<Metadata<T>>) -> Result<()> {
     let (nonce, pid, drive, guid) = arguments(std::env::args_os().skip(1))?;
     ensure!(windows::elevated()?, "Reader requires elevation");
     let pipe = Pipe::connect(&nonce, pid)?;
+    // Resolve the drive in the elevated context. Open by its verified GUID
+    // exactly once, so even a transient reassignment cannot redirect a read.
+    let local = windows::volume_guid(drive.as_bytes()[0])?;
+    ensure!(local == guid, "The selected volume changed");
+    let metadata = open(&format!(r"\\?\Volume{{{}}}", local.as_str()))?;
     serve(pipe, &drive, guid, metadata, windows::volume_guid)
 }
 
-fn serve(
+fn serve<T>(
     pipe: Pipe,
     drive: &str,
     guid: VolumeGuid,
-    metadata: Metadata,
+    mut metadata: Metadata<T>,
     resolve: impl Fn(u8) -> Result<VolumeGuid>,
 ) -> Result<()> {
     let letter = drive.as_bytes()[0];
@@ -111,25 +117,25 @@ fn serve(
             };
             *deadline.lock().unwrap() = Instant::now() + IO_TIMEOUT;
             check_cancel(&cancel)?;
-            // The NTFS providers reopen by letter. Never follow a reassignment
-            // between requests, even if the journal on the new drive is usable.
+            // An old drive handle can remain readable after reassignment. End
+            // the session instead of publishing under a different drive letter.
             verify()?;
-            dispatch(&metadata, drive, &mut serial, command, &cancel, &mut send)?;
+            dispatch(&mut metadata, &mut serial, command, &cancel, &mut send)?;
         }
     })
 }
 
-fn dispatch(
-    metadata: &Metadata,
-    drive: &str,
+fn dispatch<T>(
+    metadata: &mut Metadata<T>,
     serial: &mut Option<u64>,
     command: Packet,
     cancel: &AtomicBool,
     send: &mut dyn FnMut(Packet) -> Result<()>,
 ) -> Result<()> {
+    let device = &mut metadata.session;
     match command {
         Packet::Capture => {
-            let Ok(cursor) = (metadata.capture)(drive) else {
+            let Ok(cursor) = (metadata.capture)(device, cancel) else {
                 return send(Packet::JournalUnavailable);
             };
             // A journal reset can be recovered on the same volume; a serial
@@ -152,7 +158,7 @@ fn dispatch(
                 serial.is_none_or(|known| known == from.serial),
                 "Unexpected NTFS volume serial"
             );
-            send(match (metadata.changed)(drive, from, to, cancel) {
+            send(match (metadata.changed)(device, from, to, cancel) {
                 Ok(ids) if protocol::check_ids(&ids).is_ok() => {
                     // The NTFS provider verified both cursors against the device.
                     *serial = Some(from.serial);
@@ -177,12 +183,12 @@ fn dispatch(
                 Ok(())
             };
             let result = if let Packet::ReadMany(ids) = command {
-                (metadata.read_many)(drive, &ids, cancel).and_then(|records| {
+                (metadata.read_many)(device, &ids, cancel).and_then(|records| {
                     ensure!(records.len() <= ids.len(), "Unexpected NTFS record count");
                     records.into_iter().try_for_each(&mut emit)
                 })
             } else {
-                (metadata.read)(drive, cancel, &mut emit)
+                (metadata.read)(device, cancel, &mut emit)
             };
             if let Err(error) = result {
                 // A failed write can leave a partial frame; never append to it.
