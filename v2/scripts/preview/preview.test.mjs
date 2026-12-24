@@ -52,6 +52,41 @@ test('synthetic catalog, event lifecycle and comparison agree', async t => {
   for (const { previous, current, delta } of comparison.changes) assert.equal(current - previous, delta);
 });
 
+test('MCP setup reports executable availability and the optional index override', async t => {
+  globalThis.window = {};
+  t.after(() => { delete globalThis.window; });
+  const now = Date.UTC(2026, 3, 21, 13, 30);
+  const executable = 'C:\\Orbit v2\\orbit-mcp.exe';
+  const indexDir = 'O:\\Custom index\\Orbit';
+  for (const options of [{}, { indexDir }, { mcpAvailable: false }]) {
+    installBridge({ indexed: false, now, ...options });
+    const { invoke } = window.__TAURI_INTERNALS__;
+    assert.deepEqual(await invoke('mcp_setup'), {
+      executable, available: options.mcpAvailable ?? true, indexDir: options.indexDir ?? null,
+    });
+    assert.deepEqual((await invoke('locations')).scans, []);
+  }
+});
+
+test('a synthetic Fast failure preserves the Standard index and publishes no scan events', async t => {
+  globalThis.window = {};
+  t.after(() => { delete globalThis.window; });
+  const scanError = 'Unreadable journal';
+  installBridge({ indexed: true, now: Date.UTC(2026, 3, 21, 13, 30), journal: false, scanError });
+  const { invoke, transformCallback } = window.__TAURI_INTERNALS__;
+  const { scans } = await invoke('locations');
+  assert.equal(scans[0].journal, false);
+  const events = [];
+  for (const event of ['scan-progress', 'scan-updated']) {
+    await invoke('plugin:event|listen', { event, handler: transformCallback(e => events.push(e.event)) });
+  }
+  await assert.rejects(invoke('scan', { volume: 'O:', fast: true }), { message: scanError });
+  assert.deepEqual(events, []);
+  assert.deepEqual((await invoke('locations')).scans, scans);
+  assert.deepEqual(await invoke('scan', { volume: 'O:', fast: false }), scans[0]);
+  assert.deepEqual(events, ['scan-progress', 'scan-updated']);
+});
+
 test('loopback server serves Vite assets and excludes files outside dist', async t => {
   const temp = join(tmpdir(), 'opencode');
   await mkdir(temp, { recursive: true });
