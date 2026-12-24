@@ -23,13 +23,13 @@ export function ScanButtons({ volume, drive, summary, busy, request, readerError
     {drive?.ntfs && !readerError && <button className="action" disabled={busy} onClick={() => request(true)}>
       <Zap size={16} />Fast NTFS scan…
     </button>}
-    {drive?.ntfs && !readerError && <button className="action" disabled={busy} onClick={() => request(true, true)}>
+    {drive?.ntfs && !readerError && <button className="action" disabled={busy || summary?.estimated} onClick={() => request(true, true)}>
       <Activity size={16} />{summary ? 'Monitor changes…' : 'Scan and monitor…'}
     </button>}
   </>;
 }
 
-export function ScanInfo({ drive, volume, readerError }: Pick<ScanOptions, 'drive' | 'volume' | 'readerError'>) {
+export function ScanInfo({ drive, volume, readerError, summary }: Pick<ScanOptions, 'drive' | 'volume' | 'readerError' | 'summary'>) {
   return <div className="method-list">
     <section>
       <h3><ShieldCheck size={15} />{isDrive(volume) ? 'Standard scan' : 'Folder scan'}</h3>
@@ -41,7 +41,8 @@ export function ScanInfo({ drive, volume, readerError }: Pick<ScanOptions, 'driv
     </section>}
     {drive?.ntfs && !readerError && <section>
       <h3><Activity size={15} />Monitoring</h3>
-      <p>Off by default. Checks the change journal every minute until you stop monitoring or close Orbit.</p>
+      <p>{summary?.estimated ? 'Refresh this estimate with a successful Fast scan before starting monitoring.' :
+        'Off by default. Checks the change journal every minute until you stop monitoring or close Orbit.'}</p>
     </section>}
   </div>;
 }

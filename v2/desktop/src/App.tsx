@@ -185,7 +185,7 @@ export default function App() {
   const crumbs = useRef<HTMLElement>(null);
   useEffect(() => { if (crumbs.current) crumbs.current.scrollLeft = crumbs.current.scrollWidth; }, [folder, left, right]);
   const progress = active?.progress;
-  const monitoring = active?.watch && active.updated && (!progress || /^monitoring/i.test(progress.stage));
+  const monitoring = active?.watch && active.updated && !active.updated.estimated && (!progress || /^monitoring/i.test(progress.stage));
   const localScan = active?.volume === volume;
   const scanText = active?.stopping ? 'Stopping…' : monitoring ? `Monitoring · Updated ${date(active.updated!.scanned)}` :
     progress ? `${progress.stage}${progress.count ? ` · ${number(progress.count)} entries` : '…'}` :

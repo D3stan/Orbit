@@ -170,6 +170,11 @@ export async function checkSettings(context, origin, now, compact) {
     await page.getByText(/Local estimate\. The journal/).waitFor();
     await page.getByRole('option', { name: /^Studio Projects/ }).waitFor();
     assert.ok(await button(page, 'Compare daily scans').isDisabled());
+    await button(page, 'Scan options').click();
+    const options = page.getByRole('dialog');
+    assert.ok(await button(options, 'Monitor changes…').isDisabled());
+    assert.ok(await button(options, 'Fast NTFS scan…').isEnabled());
+    await page.keyboard.press('Escape');
     const dialog = await openWizard(page);
     assert.ok(await share(dialog).isDisabled());
     await checkConfiguration(dialog, []);
