@@ -8,6 +8,9 @@ use rusqlite::{Connection, OptionalExtension, Row, Statement, ToSql};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
+mod ranked;
+pub use ranked::{ranked, resolve_folder};
+
 #[cfg(test)]
 mod tests;
 
@@ -85,8 +88,8 @@ pub fn search(db: &Connection, query: &Search) -> Result<Vec<Item>> {
     let mut paths = Paths::new(&tx)?;
     let mut filter = String::from("id<>?");
     let mut args: Vec<&dyn ToSql> = vec![&ROOT];
-    // SQLite LIKE only folds ASCII and has a pattern size limit.
-    let native = query.query.is_ascii() && query.query.len() <= 512 && !query.query.contains('\0');
+    let pattern = like_pattern(&query.query);
+    let native = query.query.is_empty() || pattern.is_some();
     if let Some(id) = &parent {
         filter.push_str(" AND parent=?");
         args.push(id);
@@ -100,18 +103,9 @@ pub fn search(db: &Connection, query: &Search) -> Result<Vec<Item>> {
         filter.push_str(" AND latest>0 AND latest<?");
         args.push(&query.before_utc);
     }
-    let pattern;
-    if native && !query.query.is_empty() {
-        pattern = format!(
-            "%{}%",
-            query
-                .query
-                .replace('!', "!!")
-                .replace('%', "!%")
-                .replace('_', "!_")
-        );
+    if let Some(pattern) = &pattern {
         filter.push_str(" AND name LIKE ? ESCAPE '!'");
-        args.push(&pattern);
+        args.push(pattern);
     }
     let needle = (!native).then(|| fold(&query.query));
     let rank = query.offset.saturating_add(limit);
@@ -212,6 +206,20 @@ fn scan_matches(
         }
     }
     Ok(best.into_sorted_vec())
+}
+
+// SQLite LIKE only folds ASCII and has a pattern size limit.
+fn like_pattern(query: &str) -> Option<String> {
+    if query.is_empty() || !query.is_ascii() || query.len() > 512 || query.contains('\0') {
+        return None;
+    }
+    Some(format!(
+        "%{}%",
+        query
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_")
+    ))
 }
 
 fn matches_name(row: &Row<'_>, needle: Option<&str>) -> Result<bool> {
@@ -316,21 +324,42 @@ fn descendants(tx: &Connection, parent: i64, depth: usize, budget: usize) -> Res
 /// date. Absent folders count as zero, including those below the size threshold.
 pub fn growth(db: &Connection, days: i64, limit: usize) -> Result<Comparison> {
     let tx = db.unchecked_transaction()?;
+    Ok(compare_history(&tx, days, limit, None)?.0)
+}
+
+/// Return a page and the exact number of changes before pagination. The caller
+/// holds the read snapshot through authorization and this entire comparison.
+pub fn growth_page(
+    db: &Connection,
+    days: i64,
+    limit: usize,
+    offset: usize,
+) -> Result<(Comparison, usize)> {
+    compare_history(db, days, limit, Some(offset))
+}
+
+// Only paged callers need a second pass to count changes.
+fn compare_history(
+    db: &Connection,
+    days: i64,
+    limit: usize,
+    offset: Option<usize>,
+) -> Result<(Comparison, usize)> {
     let mut result = Comparison {
         baseline_day: 0,
         current_day: 0,
         changes: Vec::new(),
     };
-    let Some(current) = tx.query_row("SELECT max(day) FROM history", [], |row| {
+    let Some(current) = db.query_row("SELECT max(day) FROM history", [], |row| {
         row.get::<_, Option<i64>>(0)
     })?
     else {
-        return Ok(result);
+        return Ok((result, 0));
     };
     result.current_day = current;
     // Two seeks in the (day,id) primary key; prefer the older day on a tie.
     let target = current.saturating_sub(days.max(1));
-    let candidates = tx.query_row(
+    let candidates = db.query_row(
         "SELECT (SELECT max(day) FROM history WHERE day<=?1 AND day<?2),
                 (SELECT min(day) FROM history WHERE day>?1 AND day<?2)",
         [target, current],
@@ -341,21 +370,21 @@ pub fn growth(db: &Connection, days: i64, limit: usize) -> Result<Comparison> {
         .flatten()
         .min_by_key(|day| day.abs_diff(target))
     else {
-        return Ok(result);
+        return Ok((result, 0));
     };
     result.baseline_day = baseline;
-    if limit == 0 {
-        return Ok(result);
+    if limit == 0 && offset.is_none() {
+        return Ok((result, 0));
     }
 
     // Match known Fast generations too: a new directory may have exactly the
     // old path and slot. Legacy snapshots have only the ID and path to go by.
-    let generation = if crate::history_has_sequence(&tx)? {
+    let generation = if crate::history_has_sequence(db)? {
         "AND (ifnull(n.sequence,0)=0 OR ifnull(o.sequence,0)=0 OR n.sequence=o.sequence)"
     } else {
         ""
     };
-    let mut stmt = tx.prepare(&format!(
+    let changes = format!(
         "WITH changes(id,path,previous,current) AS (
              SELECT n.id,n.path,coalesce(o.bytes,0),n.bytes FROM history n
              LEFT JOIN history o ON o.day=?1 AND o.id=n.id AND o.path=n.path {generation} WHERE n.day=?2
@@ -363,11 +392,31 @@ pub fn growth(db: &Connection, days: i64, limit: usize) -> Result<Comparison> {
              SELECT o.id,o.path,o.bytes,0 FROM history o WHERE o.day=?1 AND NOT EXISTS (
                  SELECT 1 FROM history n WHERE n.day=?2 AND n.id=o.id AND n.path=o.path {generation}
              )
-         )
-         SELECT path,previous,current,current-previous AS delta FROM changes
-         WHERE previous<>current ORDER BY abs(current-previous) DESC,path,id LIMIT ?3",
+         )"
+    );
+    let total = if let Some(offset) = offset {
+        let total = db.query_row(
+            &format!("{changes} SELECT count(*) FROM changes WHERE previous<>current"),
+            (baseline, current),
+            |row| row.get(0),
+        )?;
+        if offset >= total || limit == 0 {
+            return Ok((result, total));
+        }
+        total
+    } else {
+        0
+    };
+    let mut stmt = db.prepare(&format!(
+        "{changes} SELECT path,previous,current,current-previous AS delta FROM changes
+         WHERE previous<>current ORDER BY abs(current-previous) DESC,path,id LIMIT ?3 OFFSET ?4"
     ))?;
-    let mut rows = stmt.query((baseline, current, limit.min(i64::MAX as usize)))?;
+    let mut rows = stmt.query((
+        baseline,
+        current,
+        limit.min(i64::MAX as usize),
+        offset.unwrap_or(0),
+    ))?;
     while let Some(row) = rows.next()? {
         result.changes.push(Change {
             path: row.get(0)?,
@@ -376,7 +425,7 @@ pub fn growth(db: &Connection, days: i64, limit: usize) -> Result<Comparison> {
             delta: row.get(3)?,
         });
     }
-    Ok(result)
+    Ok((result, total))
 }
 
 struct Paths<'db> {
