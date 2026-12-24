@@ -63,7 +63,19 @@ fn accepts_legacy_and_versioned_states_and_checks_retention() {
         let state = State::parse(&state_data(first, lowest, 2, 4), SERIAL).unwrap();
         state.validate(cursor(100), cursor(500)).unwrap();
         state.validate(cursor(500), cursor(500)).unwrap();
-        assert!(state.validate(cursor(99), cursor(500)).is_err());
+        assert_eq!(
+            state
+                .validate(cursor(99), cursor(500))
+                .unwrap_err()
+                .downcast_ref::<Churn>(),
+            Some(&Churn::Trimmed)
+        );
+        assert!(
+            !state
+                .validate(cursor(99), cursor(501))
+                .unwrap_err()
+                .is::<Churn>()
+        );
         assert!(state.validate(cursor(0), cursor(0)).is_err());
         assert!(state.validate(cursor(100), cursor(501)).is_err());
         for wrong in [
@@ -76,7 +88,7 @@ fn accepts_legacy_and_versioned_states_and_checks_retention() {
                 ..cursor(100)
             },
         ] {
-            assert!(state.validate(wrong, wrong).is_err());
+            assert!(!state.validate(wrong, wrong).unwrap_err().is::<Churn>());
         }
     }
 }
@@ -280,10 +292,12 @@ fn stops_before_collecting_the_100001st_distinct_slot() {
         .unwrap();
     assert_eq!(ids.len(), 100_000);
     let overflow = page(500, &[named(3, 300, 100_000, 1, "c")]);
-    assert!(
+    assert_eq!(
         state()
             .parse_page(&overflow, 300, 500, &mut ids, &RUNNING)
-            .is_err()
+            .unwrap_err()
+            .downcast_ref::<Churn>(),
+        Some(&Churn::TooManyChanges)
     );
     assert_eq!(ids.len(), 100_000);
     assert!(!ids.contains_key(&100_000));
@@ -304,10 +318,12 @@ fn reused_directory_slots_across_pages_require_rebuilding() {
         state()
             .parse_page(&page(300, &[old]), 100, 500, &mut ids, &RUNNING)
             .unwrap();
-        assert!(
+        assert_eq!(
             state()
                 .parse_page(&page(500, &[new]), 300, 500, &mut ids, &RUNNING)
-                .is_err()
+                .unwrap_err()
+                .downcast_ref::<Churn>(),
+            Some(&Churn::DirectoryReused)
         );
     }
 }

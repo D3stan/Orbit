@@ -8,7 +8,7 @@ use windows_sys::Win32::System::Ioctl::{
     USN_PAGE_SIZE, USN_RECORD_V2, USN_RECORD_V3, USN_RECORD_V4,
 };
 
-use super::{MAX_IDS, check_cancel};
+use super::{Churn, MAX_IDS, check_cancel};
 
 const SLOT_MASK: i64 = 0x0000_ffff_ffff_ffff;
 // The SDK structs include one trailing array element and may have padding.
@@ -74,9 +74,10 @@ impl State {
             "The volume or NTFS journal was replaced"
         );
         ensure!(
-            from.next_usn >= self.first && to.next_usn <= self.current.next_usn,
-            "The requested USN interval is no longer available"
+            to.next_usn <= self.current.next_usn,
+            "The NTFS journal moved backwards"
         );
+        ensure!(from.next_usn >= self.first, Churn::Trimmed);
         Ok(())
     }
 
@@ -170,12 +171,12 @@ impl State {
                 major != 4 && u32::from_le_bytes(field(record, header - 8)?) & 0x10 != 0;
             ensure!(
                 ids.len() < MAX_IDS || ids.contains_key(&slot),
-                "More than {MAX_IDS} changed MFT records"
+                Churn::TooManyChanges
             );
             let prior = ids.entry(slot).or_insert((sequence, directory));
             ensure!(
                 prior.0 == sequence || !(directory || prior.1),
-                "NTFS directory slot reused"
+                Churn::DirectoryReused
             );
             *prior = (sequence, directory || prior.1);
         }

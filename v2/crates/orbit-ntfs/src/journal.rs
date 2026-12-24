@@ -23,6 +23,27 @@ const MAX_INTERVAL: i64 = 256 * 1024 * 1024;
 const MAX_IDS: usize = 100_000;
 const READ_BUFFER_SIZE: usize = 256 * 1024;
 
+/// Known reasons a valid live traversal can outlast its replay window.
+/// An I/O failure, a volume change or a malformed response is never churn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Churn {
+    Trimmed,
+    TooManyChanges,
+    DirectoryReused,
+}
+
+impl std::fmt::Display for Churn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Trimmed => "NTFS discarded the start of the requested journal interval",
+            Self::TooManyChanges => "More than 100,000 changed NTFS records",
+            Self::DirectoryReused => "NTFS directory slot reused",
+        })
+    }
+}
+
+impl std::error::Error for Churn {}
+
 // FSCTL_READ_USN_JOURNAL uses METHOD_NEITHER: the driver sees our actual
 // addresses. A Rust byte array alone has no DWORD or USN alignment guarantee.
 #[repr(C, align(8))]
@@ -147,7 +168,20 @@ fn collect(
     while start < to.next_usn {
         check_cancel(cancel)?;
         request[..8].copy_from_slice(&start.to_le_bytes());
-        let page = volume.control(FSCTL_READ_USN_JOURNAL, request, buffer)?;
+        let page = volume
+            .control(FSCTL_READ_USN_JOURNAL, request, buffer)
+            .map_err(|error| {
+                // A trim can also race the read after the initial retention check.
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error)
+                    == Some(windows_sys::Win32::Foundation::ERROR_JOURNAL_ENTRY_DELETED as i32)
+                {
+                    error.context(Churn::Trimmed)
+                } else {
+                    error
+                }
+            })?;
         check_cancel(cancel)?;
         start = state.parse_page(page, start, to.next_usn, &mut ids, cancel)?;
     }
