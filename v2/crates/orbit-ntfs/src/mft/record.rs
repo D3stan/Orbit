@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use orbit_core::{Entry, ROOT};
 
 use super::{
-    ATTRIBUTE_LIST, DATA, FILE_NAME, Geometry, ID_MASK, REPARSE_POINT, STANDARD_INFO, check_cancel,
-    i64_at, u16_at, u32_at,
+    ATTRIBUTE_LIST, DATA, FILE_NAME, Geometry, ID_MASK, REPARSE_POINT, STANDARD_INFO, TreeChanged,
+    check_cancel, i64_at, u16_at, u32_at,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -282,8 +282,10 @@ impl Fields {
     }
 
     pub(super) fn needs_list(&self, record: &Record<'_>) -> bool {
+        // A POSIX hard link is usable, but an extension can still contain a
+        // higher-ranked Win32 link with a different parent.
         self.has_list
-            && (self.rank < 2 || !self.has_info || (!record.directory && self.data.is_none()))
+            && (self.rank < 3 || !self.has_info || (!record.directory && self.data.is_none()))
     }
 
     pub(super) fn finish(
@@ -404,7 +406,7 @@ impl Extensions {
             if needed && part != base {
                 ensure!(
                     part.id() != base.id(),
-                    "Stale NTFS base reference in attribute list"
+                    TreeChanged("Stale NTFS base reference in attribute list".into())
                 );
                 if self.seen.insert(part) {
                     self.parts.push(part);

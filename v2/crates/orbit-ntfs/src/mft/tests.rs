@@ -113,6 +113,7 @@ struct Disk {
     requests: Vec<i64>,
     short_read: bool,
     short_control: bool,
+    fail_request: Option<i64>,
     use_record_sequence: bool,
     cancel_after_request: Option<(usize, Arc<AtomicBool>)>,
 }
@@ -131,6 +132,7 @@ impl Disk {
             requests: Vec::new(),
             short_read: false,
             short_control: false,
+            fail_request: None,
             use_record_sequence: false,
             cancel_after_request: None,
         }
@@ -197,6 +199,9 @@ impl Device for Disk {
         assert_eq!(code, 0x90068);
         let request = i64::from_le_bytes(input.try_into().unwrap());
         self.requests.push(request);
+        if self.fail_request == Some(request) {
+            return Err(std::io::Error::other("mock NTFS lookup failure")).context("control");
+        }
         if let Some((count, cancel)) = &self.cancel_after_request
             && self.requests.len() == *count
         {
@@ -391,6 +396,29 @@ fn fragmented_mft_and_bulk_lookups_agree() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn scan_uses_the_same_control_record_for_mft_mapping_and_entry() -> Result<()> {
+    let mut disk = fragmented(512, 1024, 512);
+    // Raw reads bypass the NTFS cache. An older, intact record zero still
+    // passes the USA, signature, sequence and record number checks.
+    let mut older = Disk::new(512, 1024, 512);
+    older.set(
+        0,
+        1,
+        [
+            name("$MFT"),
+            extent(DATA, 20480, 20480, 0, 39, &[0x11, 40, 40]),
+        ],
+    );
+    disk.bytes[40 * 512..42 * 512].copy_from_slice(&older.records[&0]);
+    let entries = disk.read()?;
+    assert_eq!(entries[0].id, 0);
+    assert_eq!(entries[0].size, 25 * 1024);
+    assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
+    assert_eq!(disk.many(&[0])?, [entries[0].clone()]);
+    Ok(())
+}
+
 // A complete, single-run image. Parent validation should never need to look
 // up a child or parent through FSCTL, even when the reference is invalid.
 fn simple_scan(setup: impl FnOnce(&mut Disk)) -> Result<Vec<Entry>> {
@@ -430,6 +458,7 @@ fn full_scan_checks_reused_directories_in_either_order() -> Result<()> {
         assert_eq!(scan(SEQUENCE)?.len(), 4);
         assert_eq!(scan(0)?.len(), 4); // Unknown directory sequence.
         let err = scan(SEQUENCE + 1).unwrap_err();
+        assert!(err.is::<TreeChanged>());
         assert!(err.to_string().contains("sequences for directory 18"));
     }
     Ok(())
@@ -467,6 +496,7 @@ fn full_scan_requires_named_directories_even_for_unknown_sequences() {
             disk.set(21, 1, [link_with_sequence("child", 1, parent, 0)]);
         })
         .unwrap_err();
+        assert!(err.is::<TreeChanged>());
         assert!(
             err.to_string()
                 .contains(&format!("NTFS parent directory {parent}"))
@@ -477,8 +507,10 @@ fn full_scan_requires_named_directories_even_for_unknown_sequences() {
 #[test]
 fn full_scan_requires_root_and_checks_its_children() -> Result<()> {
     let err = simple_scan(|disk| disk.set(5, 0, [])).unwrap_err();
+    assert!(!err.is::<TreeChanged>());
     assert!(err.to_string().contains("Missing NTFS root"));
     let err = simple_scan(|disk| disk.set(5, 3, [link(".", 1, 17)])).unwrap_err();
+    assert!(!err.is::<TreeChanged>());
     assert!(err.to_string().contains("Invalid NTFS root parent"));
     let entries = simple_scan(|disk| disk.set(5, 3, [link(".", 1, 0)]))?;
     assert_eq!(entries[1].parent_id, 0);
@@ -538,16 +570,108 @@ fn stale_extensions_and_missing_listed_data_fail() {
     let mut disk = fragmented(512, 1024, 512);
     disk.edit(15)[16] ^= 1;
     disk.use_record_sequence = true;
-    assert!(disk.read().is_err()); // FSCTL and record agree, list is stale.
+    // FSCTL and record agree, but the reference in the list is stale.
+    assert!(disk.read().unwrap_err().is::<TreeChanged>());
     disk.edit(21)[38] ^= 1;
-    assert!(disk.many(&[20]).is_err()); // Extension points back to a reused base.
+    let err = disk.many(&[20]).unwrap_err();
+    assert!(err.is::<TreeChanged>());
+    assert!(format!("{err:#}").contains("Stale NTFS extension 21 for record 20"));
+    disk.records.remove(&21);
+    assert!(disk.many(&[20]).unwrap_err().is::<TreeChanged>());
     disk.set(21, 1, [name("external")]);
     put(disk.edit(21), 32, reference(20));
-    assert!(disk.many(&[20]).is_err());
+    // An intact reference but missing data is a format error, not slot reuse.
+    assert!(!disk.many(&[20]).unwrap_err().is::<TreeChanged>());
     let mut stale = list_item(DATA, 20, 0);
     stale[22] ^= 1;
     disk.set(20, 1, [name("base"), resident(ATTRIBUTE_LIST, &stale)]);
-    assert!(disk.many(&[20]).is_err());
+    assert!(disk.many(&[20]).unwrap_err().is::<TreeChanged>());
+}
+
+#[test]
+fn stale_raw_extension_rechecks_the_base_once_and_respects_deletion() -> Result<()> {
+    for deleted in [false, true] {
+        let mut disk = fragmented(512, 1024, 512);
+        // The raw image still points at 21. NTFS has freed that extension and
+        // either moved the name into the base or deleted the file altogether.
+        disk.records.remove(&21);
+        if deleted {
+            disk.records.remove(&20);
+        } else {
+            disk.set(20, 1, [name("updated"), resident(DATA, &[3])]);
+        }
+        let entries = disk.read()?;
+        assert_eq!(disk.requests, [0, 15, 18, 19, 21, 20]);
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.id == 20)
+                .map(|e| (e.name.as_str(), e.size)),
+            (!deleted).then_some(("updated", 1))
+        );
+        assert_eq!(entries.last().unwrap().id, 24);
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_device_errors_are_fatal_even_if_the_base_was_deleted() {
+    let mut disk = fragmented(512, 1024, 512);
+    disk.records.remove(&20);
+    disk.fail_request = Some(21);
+    let error = disk.read().unwrap_err();
+    assert!(error.is::<std::io::Error>() && !error.is::<TreeChanged>());
+    assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
+
+    // A broken control response for the extension must also survive the
+    // outer raw-record recovery path, even when a second lookup could succeed.
+    disk.fail_request = None;
+    disk.requests.clear();
+    disk.edit(21)[0] = 0;
+    let error = disk.read().unwrap_err();
+    assert!(!error.is::<TreeChanged>());
+    assert!(format!("{error:#}").contains("Invalid FILE signature"));
+    assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
+}
+
+#[test]
+fn preferred_win32_link_in_an_extension_beats_a_posix_base_link() -> Result<()> {
+    let mut disk = fragmented(512, 1024, 512);
+    // A file with several hard links can spill $FILE_NAME out of the base
+    // without moving either standard information or the initial data extent.
+    let list = [
+        list_item(STANDARD_INFO, 20, 0),
+        list_item(FILE_NAME, 20, 0),
+        list_item(FILE_NAME, 21, 0),
+        list_item(DATA, 20, 0),
+    ]
+    .concat();
+    disk.set(
+        20,
+        1,
+        [
+            info(0),
+            resident(ATTRIBUTE_LIST, &list),
+            link("posix", 0, 11),
+            resident(DATA, &[1, 2]),
+        ],
+    );
+    disk.edit(20)[18] = 2;
+    disk.set(21, 1, [link("windows", 3, 5)]);
+    put(disk.edit(21), 32, reference(20));
+    let pos = (70 + 2 * 20 - 5) * 512;
+    disk.bytes[pos..pos + 1024].copy_from_slice(&disk.records[&20]);
+    let entries = disk.read()?;
+    let file = entries.iter().find(|e| e.id == 20).unwrap();
+    assert_eq!(
+        (file.name.as_str(), file.parent_id, file.size),
+        ("windows", 5, 2)
+    );
+    assert_eq!(disk.many(&[20])?[0], *file);
+    // Even with a usable base name, don't trust a reused extension record.
+    disk.edit(21)[38] ^= 1;
+    assert!(disk.read().unwrap_err().is::<TreeChanged>());
+    Ok(())
 }
 
 #[test]
@@ -636,6 +760,7 @@ fn bulk_checks_directory_sequences_in_either_order_and_outside_batch() -> Result
         }
         put(disk.edit(18), 16, (SEQUENCE + 1).to_le_bytes());
         let err = disk.many(ids).unwrap_err();
+        assert!(err.is::<TreeChanged>());
         assert!(err.to_string().contains("sequences for directory 18"));
     }
     Ok(())
@@ -691,6 +816,7 @@ fn bulk_rejects_missing_and_non_directory_parents_without_rereading_requests() {
         for ids in [&[21][..], &[21, parent], &[parent, 21]] {
             disk.requests.clear();
             let err = disk.many(ids).unwrap_err();
+            assert!(err.is::<TreeChanged>());
             assert!(
                 err.to_string()
                     .contains(&format!("NTFS parent directory {parent}"))
@@ -733,7 +859,8 @@ fn bulk_preserves_48_bit_ids_and_accepts_restored_trailers() -> Result<()> {
     );
     assert_eq!(disk.requests, [16, 17, id, parent]);
     disk.edit(id)[16] ^= 1;
-    assert!(disk.many(&[id]).is_err());
+    // A self-contradictory FSCTL reply is not a race between separate reads.
+    assert!(!disk.many(&[id]).unwrap_err().is::<TreeChanged>());
     assert!(disk.many(&[-1]).is_err());
     Ok(())
 }
@@ -757,7 +884,10 @@ fn invalid_mapping_pairs_and_incomplete_reads_fail() {
     for pairs in cases {
         disk.set(0, 1, [extent(DATA, 25600, 25600, 0, 49, pairs)]);
         disk.requests.clear();
-        assert!(disk.read().is_err(), "pairs {pairs:?}");
+        assert!(
+            !disk.read().unwrap_err().is::<TreeChanged>(),
+            "pairs {pairs:?}"
+        );
         assert_eq!(
             disk.requests,
             [0],
@@ -766,7 +896,7 @@ fn invalid_mapping_pairs_and_incomplete_reads_fail() {
     }
     disk.set(0, 1, [extent(DATA, 25600, 25600, 0, 49, &[0x11, 50, 40])]);
     disk.short_read = true;
-    assert!(disk.read().is_err());
+    assert!(!disk.read().unwrap_err().is::<TreeChanged>());
 }
 
 #[test]
@@ -790,7 +920,7 @@ fn validates_attribute_bounds_and_limits_metadata_reads() {
         resident(STANDARD_INFO, &[0; 35]),
     ] {
         disk.set(17, 1, [name("base"), attr]);
-        assert!(disk.many(&[17]).is_err());
+        assert!(!disk.many(&[17]).unwrap_err().is::<TreeChanged>());
     }
 }
 
