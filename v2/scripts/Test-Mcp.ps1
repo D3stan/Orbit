@@ -53,7 +53,7 @@ function New-Fixture {
     New-Item -ItemType Directory -Path $privateVolume | Out-Null
     [IO.File]::WriteAllBytes((Join-Path $privateVolume 'private.bin'), [byte[]]::new(32))
     foreach ($folder in $volume, $privateVolume) {
-        $scan = Start-Orbit $cli "scan `"$folder`" standard"
+        $scan = Start-Orbit $cli "scan `"$folder`""
         try {
             $scan.StandardInput.BaseStream.Close()
             $output = $scan.StandardOutput.ReadToEndAsync()
@@ -149,7 +149,7 @@ function Test-SharedVolume {
 function Test-InvalidRequests {
     # Protocol 2025-11-25 reports tool input errors in content and malformed RPCs via error codes.
     Invoke-Orbit 'orbit_find' @{ volume = $volume } -ExpectError
-    Invoke-Orbit 'orbit_browse' @{ volume = $volume; parent = 5 } -ExpectError
+    Invoke-Orbit 'orbit_browse' @{ volume = $volume; parent = 9007199254740993L } -ExpectError
     Invoke-Orbit 'orbit_browse' @{ volume = $volume; parent = 'Archive' } -ExpectError
     Invoke-Orbit 'orbit_browse' @{ volume = $volume; limit = 501 } -ExpectError
     Invoke-Orbit 'orbit_largest' @{ volume = $volume; foldersOnly = 'true' } -ExpectError
