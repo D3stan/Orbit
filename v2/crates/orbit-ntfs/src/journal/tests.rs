@@ -2,6 +2,8 @@ use std::collections::{HashSet, VecDeque};
 
 use super::*;
 
+mod slots;
+
 const SERIAL: u64 = 0xabcd_1234_5678_90ef;
 const JOURNAL_ID: u64 = 0xfedc_ba98_7654_3210;
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -282,7 +284,9 @@ fn rejects_invalid_utf16_bounds_and_extent_arrays() {
 
 #[test]
 fn stops_before_collecting_the_100001st_distinct_slot() {
-    let mut ids: HashMap<_, _> = (0..99_999).map(|id| (id, (0, false))).collect();
+    let mut ids: HashMap<_, _> = (0..99_999)
+        .map(|id| (id, parse::Evidence::new(id, 0)))
+        .collect();
     let full = page(
         300,
         &[named(2, 100, 99_999, 1, "a"), named(2, 200, 7, 1, "b")],
@@ -305,7 +309,7 @@ fn stops_before_collecting_the_100001st_distinct_slot() {
 
 #[test]
 fn reused_directory_slots_across_pages_require_rebuilding() {
-    for (before_dir, after_dir) in [(true, true), (true, false), (false, true)] {
+    for (before_dir, after_dir) in [(true, true), (true, false), (false, true), (false, false)] {
         let mut old = named(2, 100, (7 << 48) | 99, 0x200, "deleted");
         let mut new = named(3, 300, (8 << 48) | 99, 0x100, "new");
         if before_dir {
@@ -314,17 +318,22 @@ fn reused_directory_slots_across_pages_require_rebuilding() {
         if after_dir {
             new[68] = 0x10;
         }
-        let mut ids = HashMap::new();
-        state()
-            .parse_page(&page(300, &[old]), 100, 500, &mut ids, &RUNNING)
-            .unwrap();
-        assert_eq!(
-            state()
-                .parse_page(&page(500, &[new]), 300, 500, &mut ids, &RUNNING)
-                .unwrap_err()
-                .downcast_ref::<Churn>(),
-            Some(&Churn::DirectoryReused)
-        );
+        let mut volume = Script::default();
+        let data = state_data(0, 0, 2, 4);
+        volume.query(SERIAL, &data);
+        volume.records(300, &[old]);
+        volume.records(500, &[new]);
+        volume.query(SERIAL, &data);
+        let result = collect(&mut volume, cursor(100), cursor(500), &RUNNING);
+        if before_dir || after_dir {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<Churn>(),
+                Some(&Churn::DirectoryReused)
+            );
+        } else {
+            assert_eq!(result.unwrap(), [99]);
+        }
+        assert!(volume.responses.is_empty());
     }
 }
 
@@ -363,8 +372,12 @@ impl Script<'_> {
     }
 
     fn page(&mut self, next: i64, usn: i64, slot: u64) {
-        let data = page(next, &[named(2, usn, slot, 1, "file")]);
-        self.responses.push_back((FSCTL_READ_USN_JOURNAL, data));
+        self.records(next, &[named(2, usn, slot, 1, "file")]);
+    }
+
+    fn records(&mut self, next: i64, records: &[Vec<u8>]) {
+        self.responses
+            .push_back((FSCTL_READ_USN_JOURNAL, page(next, records)));
     }
 }
 
