@@ -7,7 +7,7 @@ use crate::{
     windows::{self, IO_TIMEOUT, Pipe, VolumeGuid},
 };
 use anyhow::{Context, Result, bail, ensure};
-use orbit_core::{Cursor, Entry};
+use orbit_core::{Cursor, JournalSlot, NtfsEntry};
 use std::{
     ffi::OsString,
     sync::{
@@ -20,14 +20,14 @@ use std::{
 
 const IDLE: Duration = Duration::from_secs(600);
 
-type Read<T> = fn(&mut T, &AtomicBool, &mut dyn FnMut(Entry) -> Result<()>) -> Result<()>;
+type Read<T> = fn(&mut T, &AtomicBool, &mut dyn FnMut(NtfsEntry) -> Result<()>) -> Result<()>;
 
 pub struct Metadata<T> {
     pub session: T,
     pub capture: fn(&mut T, &AtomicBool) -> Result<Cursor>,
-    pub changed: fn(&mut T, Cursor, Cursor, &AtomicBool) -> Result<Vec<i64>>,
+    pub changed: fn(&mut T, Cursor, Cursor, &AtomicBool) -> Result<Vec<JournalSlot>>,
     pub read: Read<T>,
-    pub read_many: fn(&mut T, &[i64], &AtomicBool) -> Result<Vec<Entry>>,
+    pub read_many: fn(&mut T, &[i64], &AtomicBool) -> Result<Vec<NtfsEntry>>,
 }
 
 fn arguments(
@@ -229,17 +229,17 @@ fn dispatch<T>(
                 bail!("Unexpected NTFS volume serial")
             }
             match (metadata.changed)(device, from, to, cancel) {
-                Ok(ids) if protocol::check_ids(&ids).is_ok() => {
+                Ok(slots) if protocol::check_slots(&slots).is_ok() => {
                     // The NTFS provider verified both cursors against the device.
                     *serial = Some(from.serial);
-                    send(Packet::Ids(ids))
+                    send(Packet::Slots(slots))
                 }
-                Ok(ids) if ids.len() > protocol::MAX_IDS => {
+                Ok(slots) if slots.len() > protocol::MAX_IDS => {
                     send(Packet::JournalChurn(JournalChurn::TooManyChanges))
                 }
                 Ok(_) => {
                     send(Packet::Failure(Stage::Changed, 0))?;
-                    bail!("Invalid NTFS journal record numbers")
+                    bail!("Invalid NTFS journal slots")
                 }
                 Err(error) => journal_failure(Stage::Changed, error, send),
             }

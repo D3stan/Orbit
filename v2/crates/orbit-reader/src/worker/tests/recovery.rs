@@ -67,6 +67,68 @@ fn parser_diagnostics_are_specific_redacted_and_terminal() -> Result<()> {
 }
 
 #[test]
+fn invalid_provider_slots_are_terminal_and_redacted() -> Result<()> {
+    let mut metadata = mock();
+    metadata.changed = |_, _, _, _| Ok(vec![slot(24753), slot(24753)]);
+    let (mut client, worker) = session(metadata)?;
+    let error = client
+        .changed(CURSOR, CURSOR, &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(redacted(&error).contains("validate the NTFS USN journal changes"));
+    assert!(!error.is::<JournalUnavailable>() && !error.is::<JournalChurn>());
+    assert!(client.pipe.is_none());
+    assert!(worker.join().unwrap().is_err());
+    Ok(())
+}
+
+#[test]
+fn journal_and_mft_results_cannot_complete_each_others_requests() -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    let (server, worker) = test_pair()?;
+    let mut client = mock_client(server)?;
+    worker.send(&Packet::Entries(vec![entry(42)]), &cancel)?;
+    assert!(client.changed(CURSOR, CURSOR, &cancel).is_err());
+    assert!(client.pipe.is_none());
+
+    let (server, worker) = test_pair()?;
+    let mut client = mock_client(server)?;
+    worker.send(&Packet::Slots(vec![slot(42)]), &cancel)?;
+    assert!(client.read_many(&[42], &cancel).is_err());
+    assert!(client.pipe.is_none());
+    Ok(())
+}
+
+#[test]
+fn truncated_evidence_or_missing_end_never_completes_a_targeted_read() -> Result<()> {
+    for journal in [true, false] {
+        let (server, worker) = test_pair()?;
+        let mut client = mock_client(server)?;
+        let handle = thread::spawn(move || -> Result<()> {
+            let cancel = AtomicBool::new(false);
+            let command = worker.response(&cancel)?;
+            if journal {
+                assert_eq!(command, Packet::Changed(CURSOR, CURSOR));
+                worker.send_truncated(&Packet::Slots(vec![slot(42), slot(43)]), &cancel)
+            } else {
+                assert_eq!(command, Packet::ReadMany(vec![42, 43]));
+                worker.send(&Packet::Entries(vec![entry(42)]), &cancel)?;
+                worker.send_truncated(&Packet::End, &cancel)
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let error = if journal {
+            client.changed(CURSOR, CURSOR, &cancel).unwrap_err()
+        } else {
+            client.read_many(&[42, 43], &cancel).unwrap_err()
+        };
+        assert!(!error.is::<TreeChanged>() && !error.is::<JournalUnavailable>());
+        assert!(client.pipe.is_none());
+        handle.join().unwrap()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn missing_journal_is_distinct_from_bad_data_or_access_denied() -> Result<()> {
     let mut metadata = mock();
     metadata.capture = |_, _| Err(private_os_error(ERROR_JOURNAL_NOT_ACTIVE));
@@ -216,10 +278,9 @@ fn failed_writes_cannot_be_followed_by_recovery_or_completion_frames() {
 fn invalid_entries_fail_before_any_part_of_the_frame_is_written() -> Result<()> {
     let mut metadata = mock();
     metadata.read = |_, _, emit| {
-        emit(Entry {
-            name: PRIVATE.into(),
-            ..entry(0)
-        })
+        let mut invalid = entry(0);
+        invalid.entry.name = PRIVATE.into();
+        emit(invalid)
     };
     let (mut client, worker) = session(metadata)?;
     let error = client
