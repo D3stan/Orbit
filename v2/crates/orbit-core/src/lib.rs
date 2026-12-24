@@ -81,3 +81,18 @@ pub struct Search {
     pub limit: usize,
     pub offset: usize,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontend_contract_preserves_ids_and_omitted_filters() {
+        let query: Search =
+            serde_json::from_str(r#"{"parent":"4611686018427387905","filesOnly":true}"#).unwrap();
+        assert_eq!(query.parent.as_deref(), Some("4611686018427387905"));
+        assert!(query.files_only && !query.folders_only);
+        assert_eq!(query.offset, 0);
+        assert!(serde_json::from_str::<Search>(r#"{"parent":4611686018427387905}"#).is_err());
+    }
+}

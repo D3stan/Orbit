@@ -104,3 +104,54 @@ pub fn roots() -> Result<Vec<String>> {
     roots.sort();
     Ok(roots)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_roots_and_case_sensitive_siblings() {
+        assert_eq!(normalize("c:/").unwrap(), "C:");
+        assert_eq!(
+            normalize(r"d:\Projects\.\test\..\Foo\").unwrap(),
+            r"D:\Projects\Foo"
+        );
+        assert_ne!(file_for(r"C:\Case").unwrap(), file_for(r"C:\case").unwrap());
+        for bad in [
+            "",
+            "a",
+            "net",
+            "D:relative",
+            r"\\server\share",
+            r"\\?\C:\Windows",
+            r"C:\..\escape",
+            "D:\\file:stream",
+        ] {
+            assert!(normalize(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn query_connections_cannot_mutate_or_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        assert!(connect(&path, false).is_err());
+        assert!(!path.exists());
+        let write = connect(&path, true).unwrap();
+        write
+            .execute_batch("CREATE TABLE t(id INTEGER); INSERT INTO t VALUES(1);")
+            .unwrap();
+        let read = connect(&path, false).unwrap();
+        assert!(read.execute_batch("DELETE FROM t").is_err());
+        write
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES(2);")
+            .unwrap();
+        let count = || {
+            read.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count(), 1);
+        write.execute_batch("COMMIT").unwrap();
+        assert_eq!(count(), 2);
+    }
+}
