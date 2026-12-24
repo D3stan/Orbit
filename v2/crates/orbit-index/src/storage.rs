@@ -7,6 +7,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(windows)]
+mod private;
+
 pub fn normalize(volume: &str) -> Result<String> {
     let path = volume.replace('/', "\\");
     let bytes = path.as_bytes();
@@ -35,15 +38,39 @@ pub fn normalize(volume: &str) -> Result<String> {
     Ok(result)
 }
 
-pub fn location() -> Result<PathBuf> {
-    let dir = if let Some(path) = env::var_os("ORBIT_V2_INDEX_DIR") {
-        PathBuf::from(path)
+fn configured_location() -> Result<(PathBuf, bool)> {
+    let (dir, default) = if let Some(path) = env::var_os("ORBIT_V2_INDEX_DIR") {
+        (PathBuf::from(path), false)
     } else {
-        PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA unavailable")?)
-            .join("Orbit/v2/Indexes")
+        let base = env::var_os("LOCALAPPDATA").context("LOCALAPPDATA unavailable")?;
+        (PathBuf::from(base).join("Orbit/v2/Indexes"), true)
     };
     ensure!(dir.is_absolute(), "Index directory must be absolute");
-    Ok(dir)
+    Ok((dir, default))
+}
+
+pub fn location() -> Result<PathBuf> {
+    Ok(configured_location()?.0)
+}
+
+/// Check the destination before opening even the scan lock. Only the default
+/// Orbit subdirectories can be created; overrides must already be private.
+/// This is a point-in-time check: it trusts the current user, administrators
+/// and SYSTEM, including their ability to replace files or change permissions
+/// after validation. It cannot establish a file's previous permissions or contents.
+pub fn prepare_private_index(volume: &str) -> Result<()> {
+    ensure!(
+        normalize(volume)?.len() == 2,
+        "Fast scans require a drive root"
+    );
+    #[cfg(windows)]
+    {
+        let (dir, default) = configured_location()?;
+        private::prepare(&dir, default)
+            .context("Fast scans require a dedicated private index directory on a fixed NTFS drive")
+    }
+    #[cfg(not(windows))]
+    anyhow::bail!("Fast scans require Windows")
 }
 
 pub fn file_for(volume: &str) -> Result<PathBuf> {
