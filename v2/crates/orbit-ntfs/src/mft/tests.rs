@@ -391,6 +391,29 @@ fn fragmented_mft_and_bulk_lookups_agree() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn scan_uses_the_same_control_record_for_mft_mapping_and_entry() -> Result<()> {
+    let mut disk = fragmented(512, 1024, 512);
+    // Raw reads bypass the NTFS cache. An older, intact record zero still
+    // passes the USA, signature, sequence and record number checks.
+    let mut older = Disk::new(512, 1024, 512);
+    older.set(
+        0,
+        1,
+        [
+            name("$MFT"),
+            extent(DATA, 20480, 20480, 0, 39, &[0x11, 40, 40]),
+        ],
+    );
+    disk.bytes[40 * 512..42 * 512].copy_from_slice(&older.records[&0]);
+    let entries = disk.read()?;
+    assert_eq!(entries[0].id, 0);
+    assert_eq!(entries[0].size, 25 * 1024);
+    assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
+    assert_eq!(disk.many(&[0])?, [entries[0].clone()]);
+    Ok(())
+}
+
 // A complete, single-run image. Parent validation should never need to look
 // up a child or parent through FSCTL, even when the reference is invalid.
 fn simple_scan(setup: impl FnOnce(&mut Disk)) -> Result<Vec<Entry>> {

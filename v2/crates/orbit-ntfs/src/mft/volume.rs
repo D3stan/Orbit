@@ -136,7 +136,14 @@ impl<'a> Volume<'a> {
     pub(super) fn read(&mut self, emit: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
         let geo = self.geo;
         let mut scratch = vec![0; 16 + geo.record_size];
-        let mapping = self.mft_runs(&mut scratch)?;
+        let base = self
+            .get_record(0, &mut scratch)?
+            .filter(|r| r.base.is_none())
+            .context("Missing $MFT base record")?;
+        let mapping = self.mft_runs(&base)?;
+        // A raw volume read can still see an older, valid record zero. Use the
+        // same NTFS copy for both the mapping and the metadata we publish.
+        let mut mft_entry = self.entry(Some(base)).context("Invalid NTFS record 0")?;
         let mut runs = mapping.as_slice();
         let mut storage = Vec::new();
         let block = aligned_buffer(&mut storage, BLOCK_SIZE, geo.sector_size);
@@ -152,14 +159,18 @@ impl<'a> Volume<'a> {
             for (index, bytes) in block[..count].chunks_exact_mut(geo.record_size).enumerate() {
                 check_cancel(self.cancel)?;
                 let id = first_id + index as i64;
-                let raw = Record::parse(bytes, id, geo.sector_size, None)
-                    .and_then(|record| self.entry(record));
-                let parsed = match raw {
-                    Ok(entry) => entry,
-                    Err(err) if err.is::<std::io::Error>() => return Err(err),
-                    // A live update can tear a record, change its signature or
-                    // race an extension lookup. Ask NTFS for a consistent copy.
-                    Err(_) => self.read_one(id, &mut scratch)?,
+                let parsed = if id == 0 {
+                    mft_entry.take()
+                } else {
+                    let raw = Record::parse(bytes, id, geo.sector_size, None)
+                        .and_then(|record| self.entry(record));
+                    match raw {
+                        Ok(entry) => entry,
+                        Err(err) if err.is::<std::io::Error>() => return Err(err),
+                        // A live update can tear a record, change its signature or
+                        // race an extension lookup. Ask NTFS for a consistent copy.
+                        Err(_) => self.read_one(id, &mut scratch)?,
+                    }
                 };
                 if let Some(parsed) = parsed {
                     // Check only the final parse, including any FSCTL retry.
@@ -257,15 +268,11 @@ impl<'a> Volume<'a> {
         fields.finish(&base, expects_data)
     }
 
-    fn mft_runs(&mut self, scratch: &mut [u8]) -> Result<Vec<Run>> {
+    fn mft_runs(&mut self, base: &Record<'_>) -> Result<Vec<Run>> {
         let geo = self.geo;
-        let base = self
-            .get_record(0, scratch)?
-            .filter(|r| r.base.is_none())
-            .context("Missing $MFT base record")?;
         let mut runs = Runs::default();
-        runs.add_mft_record(&base, geo)?;
-        self.extensions(&base, true, |part| runs.add_mft_record(part, geo))?;
+        runs.add_mft_record(base, geo)?;
+        self.extensions(base, true, |part| runs.add_mft_record(part, geo))?;
         let runs = runs.finish(geo.mft_len)?;
         ensure!(
             runs.first()
