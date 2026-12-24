@@ -124,6 +124,7 @@ try {
     try {
         Wait-ForItem $app 'Search indexed names'
         Wait-ForItem $app 'Settings'
+        Wait-ForItem $app 'Review rescan request'
         Wait-ForItem $app 'Files and folders' 'Orbit fixture.bin'
         Wait-ForItem $app 'Orbit fixture.bin'
         Wait-ForItem $app 'Add to review list'

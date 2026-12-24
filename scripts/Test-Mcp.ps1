@@ -44,7 +44,7 @@ function New-Fixture {
     $recent = New-Item -ItemType Directory -Path (Join-Path $volume 'Recent')
     [IO.File]::WriteAllBytes((Join-Path $archive.FullName $filename), [byte[]]::new(8192))
     [IO.File]::WriteAllBytes((Join-Path $archive.FullName 'notes.txt'), [byte[]]::new(64))
-    [IO.File]::WriteAllBytes((Join-Path $recent.FullName 'Report new.bin'), [byte[]]::new(256))
+    [IO.File]::WriteAllBytes((Join-Path $recent.FullName 'Report new.tmp'), [byte[]]::new(256))
     # Set the directory timestamp last: a folder includes its newest descendant.
     $old = [DateTimeOffset]::FromUnixTimeSeconds(1600000000).UtcDateTime
     foreach ($file in $archive.GetFiles()) { $file.LastWriteTimeUtc = $old }
@@ -99,12 +99,14 @@ function Invoke-Orbit([string]$Name, [hashtable]$Arguments = @{}, [switch]$Expec
         Assert-True (-not [string]::IsNullOrWhiteSpace($text)) "Missing tool error from $Name"
         return
     }
-    if ($Name -ne 'orbit_growth') {
-        Assert-True ($text.TrimStart().StartsWith('[')) "Expected an array from $Name"
-    }
-    $items = ConvertFrom-Json -InputObject $text
-    foreach ($item in $items) {
-        if ($Name -ne 'orbit_volumes' -and $Name -ne 'orbit_growth') {
+    $page = ConvertFrom-Json -InputObject $text
+    if ($Name -eq 'orbit_request_rescan') { return $page }
+    Assert-True ($page.total -ge 0 -and $page.hasMore -is [bool]) "Missing page metadata from $Name"
+    if ($Name -eq 'orbit_growth') { return $page }
+    $skip = if ($Arguments.ContainsKey('offset')) { $Arguments.offset } else { 0 }
+    Assert-True ($page.items -is [array] -and $page.hasMore -eq (($skip + $page.items.Count) -lt $page.total)) "Wrong pagination from $Name"
+    foreach ($item in $page.items) {
+        if ($Name -ne 'orbit_volumes' -and $Name -ne 'orbit_file_types') {
             foreach ($key in 'id', 'parentId') {
                 Assert-True ($item.PSObject.Properties.Name -ccontains $key -and $item.$key -is [string] -and
                     $item.$key -cmatch '^-?[0-9]+$') "Expected decimal string $key from $Name"
@@ -120,6 +122,9 @@ function Test-PrivateVolume([string]$Root) {
     Invoke-Orbit 'orbit_find' @{ volume = $Root; query = 'bin' } -ExpectError
     Invoke-Orbit 'orbit_stale_folders' @{ volume = $Root; days = 30 } -ExpectError
     Invoke-Orbit 'orbit_growth' @{ volume = $Root; days = 7 } -ExpectError
+    Invoke-Orbit 'orbit_cleanup_candidates' @{ volume = $Root } -ExpectError
+    Invoke-Orbit 'orbit_file_types' @{ volume = $Root } -ExpectError
+    Invoke-Orbit 'orbit_request_rescan' @{ volume = $Root } -ExpectError
 }
 
 function Test-SharedVolume {
@@ -129,6 +134,8 @@ function Test-SharedVolume {
     $page = @(Invoke-Orbit 'orbit_browse' @{ volume = $volume; parent = '5'; limit = 1; offset = 1 })
     Assert-True ($page.Count -eq 1 -and $page[0].id -eq $root[1].id) 'Wrong page of folders'
     $children = @(Invoke-Orbit 'orbit_browse' @{ volume = $volume; parent = $root[0].id; limit = 2 })
+    $byPath = @(Invoke-Orbit 'orbit_browse' @{ volume = $volume; path = 'Archive'; limit = 1; sortBy = 'logical' })
+    Assert-True ($byPath.Count -eq 1 -and $byPath[0].id -eq $children[0].id) 'Path and ID browse differ'
     Assert-True ($children.Count -eq 2 -and $children[0].path -eq (Join-Path $volume "Archive\$filename") -and
         -not $children[0].isDirectory -and $children[0].parentId -eq $root[0].id -and
         $children[1].name -ceq 'notes.txt' -and $children[1].parentId -eq $root[0].id) 'Wrong nested listing'
@@ -140,7 +147,7 @@ function Test-SharedVolume {
     $hits = @(Invoke-Orbit 'orbit_find' @{ volume = $volume; query = 'report'; beforeUtc = 1700000000; minBytes = 128; foldersOnly = $false })
     Assert-True ($hits.Count -eq 1 -and $hits[0].id -eq $children[0].id -and $hits[0].bytes -eq 8192 -and
         $hits[0].modifiedUtc -eq 1600000000) 'Wrong search result'
-    # Same call shape as the agent example in the README, on a synthetic index.
+    # A name fragment can be used to locate an extension inside a folder.
     $matchesByName = @(Invoke-Orbit 'orbit_find' @{ volume = $volume; query = '.txt' })
     $textFiles = @($matchesByName | Where-Object { !$_.isDirectory -and $_.name -like '*.txt' })
     Assert-True ($textFiles.Count -eq 1 -and $textFiles[0].bytes -eq 64) 'Wrong extension search total'
@@ -149,6 +156,17 @@ function Test-SharedVolume {
     $growth = Invoke-Orbit 'orbit_growth' @{ volume = $volume; days = 7; limit = 10 }
     Assert-True ($growth.PSObject.Properties.Name -ccontains 'baselineDay' -and
         $growth.PSObject.Properties.Name -ccontains 'currentDay' -and $growth.changes.Count -eq 0) 'Expected a single snapshot with no changes'
+    $types = @(Invoke-Orbit 'orbit_file_types' @{ volume = $volume; path = 'Archive' })
+    Assert-True (($types | Measure-Object -Property bytes -Sum).Sum -eq 8256) 'Type totals must count only files in Archive'
+    $reviewItems = @(Invoke-Orbit 'orbit_cleanup_candidates' @{ volume = $volume; path = 'Recent' })
+    Assert-True ($reviewItems.Count -eq 1 -and $reviewItems[0].category -ceq 'temporary' -and
+        $reviewItems[0].bytes -eq 256 -and $reviewItems[0].reason -and $reviewItems[0].confidence -and
+        $reviewItems[0].modifiedAt -and $reviewItems[0].review) 'Expected review guidance for the temporary file'
+    $folders = @(Invoke-Orbit 'orbit_largest' @{ volume = $volume; nonOverlapping = $true })
+    Assert-True ($folders.Count -eq 2 -and $folders[0].id -eq $root[0].id -and $folders[1].id -eq $root[1].id) 'Expected disjoint child folders'
+    $request = Invoke-Orbit 'orbit_request_rescan' @{ volume = $volume }
+    $review = ConvertFrom-Json -InputObject $request.request
+    Assert-True ($review.orbitRequest -ceq 'rescan' -and $review.volume -ceq $volume -and !$review.journal) 'Unexpected rescan request'
 }
 
 function Test-InvalidRequests {
@@ -157,6 +175,8 @@ function Test-InvalidRequests {
     Invoke-Orbit 'orbit_browse' @{ volume = $volume; parent = 9007199254740993L } -ExpectError
     Invoke-Orbit 'orbit_browse' @{ volume = $volume; parent = 'Archive' } -ExpectError
     Invoke-Orbit 'orbit_browse' @{ volume = $volume; limit = 501 } -ExpectError
+    Invoke-Orbit 'orbit_browse' @{ volume = $volume; path = 'Archive'; parent = '5' } -ExpectError
+    Invoke-Orbit 'orbit_largest' @{ volume = $volume; sortBy = 'name' } -ExpectError
     Invoke-Orbit 'orbit_largest' @{ volume = $volume; foldersOnly = 'true' } -ExpectError
     Invoke-Orbit 'orbit_largest' @{ volume = $volume; foldersOnly = $true; filesOnly = $true } -ExpectError
     Invoke-Orbit 'orbit_stale_folders' @{ volume = $volume; days = -1 } -ExpectError
@@ -167,8 +187,9 @@ function Test-InvalidRequests {
     Invoke-Rpc 'unknown/method' @{} -32601
 }
 
-function Test-McpSession([string]$Share) {
+function Test-McpSession([string]$Share, [switch]$Exclude) {
     $arguments = if ($Share) { "--share `"$Share`"" } else { '' }
+    if ($Exclude) { $arguments += " --exclude `"$Share\Archive`"" }
     $server = Start-Orbit $mcp $arguments
     try {
         Invoke-Rpc 'tools/list' @{} -32002
@@ -178,8 +199,8 @@ function Test-McpSession([string]$Share) {
         Assert-True ($init.protocolVersion -eq '2025-11-25' -and $init.serverInfo.name -eq 'orbit') 'Unexpected MCP handshake'
         Send-Frame @{ jsonrpc = '2.0'; method = 'notifications/initialized' }
         $tools = (Invoke-Rpc 'tools/list').tools
-        Assert-True ($tools.Count -eq 6) 'Expected exactly six tools'
-        foreach ($name in 'orbit_volumes', 'orbit_browse', 'orbit_largest', 'orbit_find', 'orbit_stale_folders', 'orbit_growth') {
+        Assert-True ($tools.Count -eq 9) 'Expected exactly nine tools'
+        foreach ($name in 'orbit_volumes', 'orbit_browse', 'orbit_largest', 'orbit_find', 'orbit_stale_folders', 'orbit_growth', 'orbit_cleanup_candidates', 'orbit_file_types', 'orbit_request_rescan') {
             $tool = @($tools | Where-Object name -ceq $name)
             Assert-True ($tool.Count -eq 1 -and $tool[0].annotations.readOnlyHint) "Missing or invalid tool: $name"
             if ($name -eq 'orbit_browse') {
@@ -188,7 +209,18 @@ function Test-McpSession([string]$Share) {
         }
 
         $volumes = @(Invoke-Orbit 'orbit_volumes')
-        if ($Share) {
+        if ($Exclude) {
+            Assert-True ($volumes.Count -eq 1 -and $volumes[0].filtered -and $volumes[0].bytes -eq 256 -and $volumes[0].files -eq 1) 'Private folder contributed to totals'
+            $hits = @(Invoke-Orbit 'orbit_find' @{ volume = $volume; query = 'Report' })
+            Assert-True ($hits.Count -eq 1 -and $hits[0].name -eq 'Report new.tmp') 'Excluded search hit'
+            Assert-True ($null -eq $volumes[0].skipped) 'Exclusions should hide the whole-scan skip count'
+            Invoke-Orbit 'orbit_browse' @{ volume = $volume; path = 'Archive' } -ExpectError
+            Invoke-Orbit 'orbit_file_types' @{ volume = $volume; path = 'Archive' } -ExpectError
+            $types = @(Invoke-Orbit 'orbit_file_types' @{ volume = $volume })
+            Assert-True ($types.Count -eq 1 -and $types[0].files -eq 1 -and $types[0].bytes -eq 256) 'Excluded files reached type totals'
+            Invoke-Orbit 'orbit_growth' @{ volume = $volume } -ExpectError
+        }
+        elseif ($Share) {
             Assert-True ($volumes.Count -eq 1 -and $volumes[0].volume -eq $volume -and $volumes[0].bytes -eq 8512 -and
                 $volumes[0].files -eq 3 -and $volumes[0].skipped -eq 0) 'Expected only the shared fixture index'
             Test-PrivateVolume $privateVolume
@@ -212,6 +244,7 @@ try {
     New-Fixture
     Test-McpSession
     Test-McpSession -Share $volume
-    Write-Host 'PASS Orbit MCP: handshake, privacy, six read-only tools, invalid requests and shutdown'
+    Test-McpSession -Share $volume -Exclude
+    Write-Host 'PASS Orbit MCP: handshake, exclusions, nine read-only tools, invalid requests and shutdown'
 }
 finally { Remove-Item -LiteralPath $sandbox -Recurse -Force }
