@@ -7,7 +7,7 @@ Orbit is a Windows disk usage explorer inspired by [Radix for macOS](https://git
 | [v2 preview](v2/README.md) · Rust, Tauri and React | `dist\Orbit-v2\orbit-desktop.exe` or `dist\Orbit-v2.zip` | Windows x64, WebView2 Runtime |
 | v1 · C# and WPF | `dist\Orbit\Orbit.exe` or `dist\Orbit.zip` | Windows x64, .NET 9 Desktop Runtime |
 
-The two versions have separate indexes, history and MCP settings. The v1 source is tagged `orbit-v1`. For the unsigned v2 preview, start with a Standard scan as a regular user. See the [v2 instructions](v2/README.md) for permissions, usage, building and testing. The rest of this page covers **v1**.
+The two versions have separate indexes, history and MCP settings. The v1 source is tagged `orbit-v1`. For the unsigned v2 preview, start with a Standard scan as a regular user. See the [v2 instructions](v2/README.md) for permissions, usage, building and testing, and [benchmarks](v2/BENCHMARKS.md) for the measurements and their limits. The rest of this page covers **v1**.
 
 ## Run and scan
 
