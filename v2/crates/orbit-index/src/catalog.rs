@@ -31,7 +31,8 @@ pub fn volumes() -> Result<Vec<Summary>> {
 pub fn summary(db: &Connection) -> Result<Summary> {
     let tx = db.unchecked_transaction()?;
     Ok(tx.query_row(
-        "SELECT root,scanned,skipped,journal IS NOT NULL,bytes,disk,files
+        "SELECT root,scanned,skipped,journal IS NOT NULL,bytes,disk,files,
+                journal IS NOT NULL AND usn IS NULL
          FROM meta JOIN nodes ON nodes.id=? LIMIT 1",
         [ROOT],
         |row| {
@@ -43,6 +44,7 @@ pub fn summary(db: &Connection) -> Result<Summary> {
                 bytes: row.get(4)?,
                 allocated: row.get(5)?,
                 files: row.get(6)?,
+                estimated: row.get(7)?,
             })
         },
     )?)

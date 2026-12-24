@@ -173,7 +173,7 @@ fn journal_indexes_require_both_grants_for_every_tool() {
     // Even an empty, non-NULL journal value marks an elevated index.
     Connection::open(&elevated)
         .unwrap()
-        .execute("UPDATE meta SET journal=''", [])
+        .execute("UPDATE meta SET journal='',usn=0", [])
         .unwrap();
     let before = fs::read(&elevated).unwrap();
     let calls = [
@@ -219,6 +219,26 @@ fn journal_indexes_require_both_grants_for_every_tool() {
     }
     assert_eq!(fs::read(elevated).unwrap(), before);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn unconfirmed_fast_estimates_stay_local_even_with_elevated_grants() {
+    let dir = sandbox();
+    let db = Connection::open(fixture(dir.path(), "Z:")).unwrap();
+    db.execute("UPDATE meta SET journal='123',usn=NULL,serial='45'", [])
+        .unwrap();
+    let calls = [
+        ("orbit_volumes", json!({})),
+        ("orbit_browse", json!({"volume":"Z:"})),
+    ];
+    for flags in [
+        &["--share", "Z:"][..],
+        &["--share-all", "--include-elevated"],
+    ] {
+        let results = run(dir.path(), flags, &calls);
+        assert_eq!(data(&results[0]), json!([]));
+        assert_eq!(results[1]["isError"], true);
+    }
 }
 
 #[test]

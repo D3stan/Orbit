@@ -44,6 +44,7 @@ fn root_and_item_use_recorded_paths_and_rollups() -> Result<()> {
             scanned: 123,
             skipped: 2,
             journal: true,
+            estimated: false,
             bytes: 90,
             allocated: 112,
             files: 3,

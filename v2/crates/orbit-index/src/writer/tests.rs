@@ -510,6 +510,51 @@ fn replay_repairs_missing_parent_and_only_final_tree_is_visible() -> Result<()> 
 }
 
 #[test]
+fn busy_first_scan_requires_a_complete_tree_and_cannot_replace_a_saved_scan() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    let estimate = |db: &mut Connection, parent, skipped| {
+        reconcile_live(
+            db,
+            "Z:",
+            CURSOR,
+            &RUN,
+            |emit| {
+                emit(dir(ROOT, 0, "."))?;
+                emit(file(8, parent, MIB))?;
+                Ok(skipped)
+            },
+            || Ok(Replay::Busy),
+        )
+    };
+    for (parent, skipped) in [(404, 0), (ROOT, 1)] {
+        assert!(estimate(&mut db, parent, skipped).is_err());
+        assert!(crate::catalog::summary(&db).is_err());
+    }
+    estimate(&mut db, ROOT, 0)?;
+    let summary = crate::catalog::summary(&db)?;
+    assert!(summary.journal && summary.estimated);
+    assert_eq!(summary.bytes, MIB);
+    assert_eq!(checkpoint(&db)?, None);
+    assert!(update(&mut db, &[], &[], NEXT, &RUN).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM history", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    replace_standard(&mut db, "Z:", &RUN, |emit| {
+        emit(dir(ROOT, 0, "."))?;
+        Ok((0, 100))
+    })?;
+    let old = crate::catalog::summary(&db)?;
+    assert!(estimate(&mut db, ROOT, 0).is_err());
+    assert_eq!(crate::catalog::summary(&db)?, old);
+    let mut db = seed()?;
+    assert!(estimate(&mut db, ROOT, 0).is_err());
+    assert_eq!(checkpoint(&db)?, Some(CURSOR));
+    assert_eq!(path(&db, 12)?.as_deref(), Some(r"Z:\A\nested"));
+    Ok(())
+}
+
+#[test]
 fn failed_replay_never_publishes_an_intermediate_baseline() -> Result<()> {
     let mut db = seed()?;
     for case in 0..5 {

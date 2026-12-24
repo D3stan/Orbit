@@ -94,7 +94,8 @@ impl Shares {
         // on its first row so SQLite holds the same read snapshot across that BEGIN,
         // even if a writer replaces the standard index with an elevated one.
         let mut check = db.prepare(
-            "SELECT 1 FROM meta WHERE root COLLATE BINARY = ?1 AND (journal IS NULL OR ?2)
+            "SELECT 1 FROM meta WHERE root COLLATE BINARY = ?1
+             AND (journal IS NULL OR (?2 AND usn IS NOT NULL))
              AND (SELECT count(*) FROM meta) = 1",
         )?;
         let mut rows = check.query((volume, self.include_elevated))?;
@@ -126,8 +127,8 @@ mod tests {
         let writer = Connection::open(&path)?;
         writer.execute_batch(
             "PRAGMA journal_mode=WAL;
-             CREATE TABLE meta(root TEXT, scanned INTEGER, skipped INTEGER, journal TEXT);
-             INSERT INTO meta VALUES('Z:',1,0,NULL);
+              CREATE TABLE meta(root TEXT, scanned INTEGER, skipped INTEGER, journal TEXT, usn INTEGER);
+              INSERT INTO meta VALUES('Z:',1,0,NULL,NULL);
              CREATE TABLE nodes(id INTEGER PRIMARY KEY, bytes INTEGER, disk INTEGER, files INTEGER);
              INSERT INTO nodes VALUES(5,100,4096,1);",
         )?;

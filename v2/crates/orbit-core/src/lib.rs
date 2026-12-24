@@ -52,7 +52,10 @@ pub struct Summary {
     pub volume: String,
     pub scanned: i64,
     pub skipped: i64,
+    /// Non-null journal provenance denotes a Fast index, even without a USN.
     pub journal: bool,
+    #[serde(default)]
+    pub estimated: bool,
     pub bytes: i64,
     pub allocated: i64,
     pub files: i64,

@@ -54,7 +54,7 @@ fn publish(
     db: &mut Connection,
     depth: i64,
     cursor: Cursor,
-    after_indexing: impl FnOnce() -> Result<()>,
+    after_stream: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     writer::reconcile(
         db,
@@ -93,7 +93,7 @@ fn publish(
             Ok(0)
         },
         || {
-            after_indexing()?;
+            after_stream()?;
             Ok((vec![], vec![], cursor))
         },
     )
@@ -147,14 +147,14 @@ fn sqlite_full_rolls_back_publication() -> Result<()> {
         let cap = pages + 24;
         let limit: i64 = db.query_row(&format!("PRAGMA max_page_count={cap}"), [], |r| r.get(0))?;
         assert_eq!(limit, cap);
-        let mut indexed = false;
+        let mut streamed = false;
         let error = publish(&mut db, DEPTH, NEW, || {
-            indexed = true;
+            streamed = true;
             assert_eq!(snapshot(&read)?, old);
             Ok(())
         })
         .unwrap_err();
-        assert!(indexed, "failed before publication: {error:#}");
+        assert!(streamed, "failed during enumeration: {error:#}");
         assert_eq!(
             error
                 .downcast_ref::<rusqlite::Error>()

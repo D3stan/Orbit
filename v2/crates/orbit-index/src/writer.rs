@@ -172,7 +172,6 @@ fn replace_with(
 }
 
 /// Publish a live NTFS traversal and one bounded journal replay together.
-/// The caller bounds/reads the interval, and neither closure needs a database.
 pub fn reconcile(
     db: &mut Connection,
     volume: &str,
@@ -181,16 +180,73 @@ pub fn reconcile(
     produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<i64>,
     catch_up: impl FnOnce() -> Result<(Vec<Entry>, Vec<i64>, Cursor)>,
 ) -> Result<()> {
+    reconcile_live(db, volume, start, cancel, produce, || {
+        let (changed, deleted, end) = catch_up()?;
+        Ok(Replay::Complete {
+            changed,
+            deleted,
+            end,
+        })
+    })
+}
+
+/// Only an exhausted, known churn condition may request an estimate. Never
+/// translate arbitrary failures, incomplete file reads or cancellation to one.
+pub enum Replay {
+    Complete {
+        changed: Vec<Entry>,
+        deleted: Vec<i64>,
+        end: Cursor,
+    },
+    Busy,
+}
+
+pub fn reconcile_live(
+    db: &mut Connection,
+    volume: &str,
+    start: Cursor,
+    cancel: &AtomicBool,
+    produce: impl FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<i64>,
+    catch_up: impl FnOnce() -> Result<Replay>,
+) -> Result<()> {
     write(db, cancel, |tx| {
         ensure!(start.next_usn >= 0, "Invalid journal position");
-        let (skipped, (), incomplete) = load(tx, cancel, |emit| Ok((produce(emit)?, ())))?;
-        // Index creation can take longer than the MFT traversal. Capture the
-        // end position after it, and never chase subsequent writes in a loop.
+        // Close the interval as soon as the final MFT batch arrives. Rollups
+        // and index sorts can take seconds and generate further drive activity.
+        let (skipped, replay, incomplete) = load(tx, cancel, |emit| {
+            let skipped = produce(emit)?;
+            check(cancel)?;
+            Ok((skipped, catch_up()?))
+        })?;
+        check(cancel)?;
+        let Replay::Complete {
+            changed,
+            deleted,
+            end,
+        } = replay
+        else {
+            ensure!(
+                skipped == 0 && incomplete.is_empty(),
+                "Cannot estimate an incomplete NTFS tree"
+            );
+            // The old meta row is still present inside this transaction. Never
+            // displace a completed scan (including Standard) with an estimate.
+            let previous: bool =
+                tx.query_row("SELECT EXISTS(SELECT 1 FROM meta)", [], |r| r.get(0))?;
+            ensure!(
+                !previous,
+                "The drive stayed busy. Your saved scan is unchanged. Try another Fast scan later."
+            );
+            build_indexes(tx)?;
+            // Preserve the non-NULL elevated marker for older clients. A NULL
+            // USN prevents resume. Estimates never contribute to daily history.
+            tx.execute("INSERT INTO meta(root,scanned,skipped,journal,usn,serial) VALUES(?1,?2,0,?3,NULL,?4)",
+                params![volume, now()?, start.journal_id.to_string(), start.serial.to_string()])?;
+            return Ok(());
+        };
+        validate_interval(start, end)?;
         build_indexes(tx)?;
         check(cancel)?;
-        let (changed, deleted, end) = catch_up()?;
-        check(cancel)?;
-        validate_interval(start, end)?;
         // A parent missing during enumeration may arrive in this batch. Every
         // surviving edge must be valid before publishing the final checkpoint.
         tree::apply(tx, &changed, &deleted, incomplete, cancel)?;
