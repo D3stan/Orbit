@@ -1,0 +1,23 @@
+# Orbit v2 desktop preview
+
+Run from the repository root in PowerShell with Node 22.12+ and a locally installed Microsoft Edge or Google Chrome:
+
+```powershell
+npm.cmd --prefix v2/desktop ci
+npm.cmd --prefix v2/desktop run build
+npm.cmd --prefix v2/scripts/preview ci
+npm.cmd --prefix v2/scripts/preview test
+npm.cmd --prefix v2/scripts/preview run preview
+```
+
+`test` checks the bridge and HTTP server in Node without starting a browser. `preview` requires a current Chromium `Local State` seed at `%USERPROFILE%\.config\opencode\chrome-seed\Local State`. If the Windows password changed, refresh the seed before running. Every launch copies it into a unique profile under `%LOCALAPPDATA%\Temp\opencode`. A missing or invalid seed stops the run before launch. The runner closes the browser and loopback server and removes the temporary profile on exit.
+
+The runner serves `v2/desktop/dist` on a random port at `127.0.0.1`. Playwright injects the synthetic `O:` drive into each page before the app starts. No Tauri process, database, real scan, or elevation is involved. The two pages simulate an empty index and a saved scan. The runner checks visible drive and folder names and fails on uncaught browser errors, console errors, HTTP errors or external requests.
+
+Screenshots default to `v2/scripts/preview/screenshots/`. To choose a directory, pass an absolute path after `--`:
+
+```powershell
+npm.cmd --prefix v2/scripts/preview run preview -- "$env:LOCALAPPDATA\Temp\opencode\orbit-shots"
+```
+
+Expect `overview-large.png`, `overview-compact.png`, `populated-large.png` and `populated-compact.png` at the Tauri window's default (1420 × 900) and minimum (940 × 620) sizes. `treemap.png` and `compare.png` are captured when the corresponding accessible buttons exist. Use the paths printed by the current run; the runner leaves earlier files in place.
