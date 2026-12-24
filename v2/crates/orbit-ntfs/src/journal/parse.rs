@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -74,7 +74,7 @@ impl State {
         page: &[u8],
         start: i64,
         end: i64,
-        ids: &mut HashSet<i64>,
+        ids: &mut HashMap<i64, (u16, bool)>,
         cancel: &AtomicBool,
     ) -> Result<i64> {
         // Use NTFS's continuation USN because padding may separate journal records.
@@ -138,13 +138,24 @@ impl State {
                 );
             }
 
-            // The upper 16 bits are a sequence number, which changes on slot reuse.
-            let slot = i64::from_le_bytes(field(record, 8)?) & SLOT_MASK;
+            // Slots are sufficient for looking up the current record. A different
+            // directory in the same slot, however, must never inherit an earlier
+            // directory's subtree. Ask the engine to rebuild in this rare case.
+            let reference = u64::from_le_bytes(field(record, 8)?);
+            let slot = reference as i64 & SLOT_MASK;
+            let sequence = (reference >> 48) as u16;
+            let directory =
+                major != 4 && u32::from_le_bytes(field(record, header - 8)?) & 0x10 != 0;
             ensure!(
-                ids.len() < MAX_IDS || ids.contains(&slot),
+                ids.len() < MAX_IDS || ids.contains_key(&slot),
                 "More than {MAX_IDS} changed MFT records"
             );
-            ids.insert(slot);
+            let prior = ids.entry(slot).or_insert((sequence, directory));
+            ensure!(
+                prior.0 == sequence || !(directory || prior.1),
+                "NTFS directory slot reused"
+            );
+            *prior = (sequence, directory || prior.1);
             floor = usn + 1;
             rest = tail;
         }

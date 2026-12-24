@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use super::*;
 
@@ -144,12 +144,15 @@ fn collects_distinct_slots_across_pages_and_excludes_the_endpoint() {
             named(3, start + 128, renamed, 0x1000, "old.txt"),
         ],
     );
-    let mut ids = HashSet::new();
+    let mut ids = HashMap::new();
     let next = state()
         .parse_page(&first, start, end, &mut ids, &RUNNING)
         .unwrap();
     assert_eq!(next, start + 256);
-    assert_eq!(ids, HashSet::from([0xffff_ffff_ffff, 0x8000_1234_5678]));
+    assert_eq!(
+        ids.keys().copied().collect::<HashSet<_>>(),
+        HashSet::from([0xffff_ffff_ffff, 0x8000_1234_5678])
+    );
 
     let last = page(
         end + 128,
@@ -167,14 +170,14 @@ fn collects_distinct_slots_across_pages_and_excludes_the_endpoint() {
         end + 128
     );
     assert_eq!(
-        ids,
+        ids.keys().copied().collect::<HashSet<_>>(),
         HashSet::from([0xffff_ffff_ffff, 0x8000_1234_5678, 0x1000_0000_0001])
     );
     ids.clear();
     state()
         .parse_page(&last, next, next + 128, &mut ids, &RUNNING)
         .unwrap();
-    assert_eq!(ids, HashSet::from([0x8000_1234_5678]));
+    assert_eq!(ids.keys().copied().collect::<Vec<_>>(), [0x8000_1234_5678]);
     ids.clear();
     assert!(
         state()
@@ -187,7 +190,7 @@ fn collects_distinct_slots_across_pages_and_excludes_the_endpoint() {
 fn reject(page: Vec<u8>) {
     assert!(
         state()
-            .parse_page(&page, 100, 500, &mut HashSet::new(), &RUNNING)
+            .parse_page(&page, 100, 500, &mut HashMap::new(), &RUNNING)
             .is_err(),
         "Accepted {page:?}"
     );
@@ -230,7 +233,7 @@ fn rejects_unknown_versions_and_unmappable_file_ids() {
                     &page(500, &[extents(100)]),
                     100,
                     500,
-                    &mut HashSet::new(),
+                    &mut HashMap::new(),
                     &RUNNING
                 )
                 .is_err()
@@ -264,7 +267,7 @@ fn rejects_invalid_utf16_bounds_and_extent_arrays() {
 
 #[test]
 fn stops_before_collecting_the_100001st_distinct_slot() {
-    let mut ids: HashSet<_> = (0..99_999).collect();
+    let mut ids: HashMap<_, _> = (0..99_999).map(|id| (id, (0, false))).collect();
     let full = page(
         300,
         &[named(2, 100, 99_999, 1, "a"), named(2, 200, 7, 1, "b")],
@@ -280,7 +283,30 @@ fn stops_before_collecting_the_100001st_distinct_slot() {
             .is_err()
     );
     assert_eq!(ids.len(), 100_000);
-    assert!(!ids.contains(&100_000));
+    assert!(!ids.contains_key(&100_000));
+}
+
+#[test]
+fn reused_directory_slots_across_pages_require_rebuilding() {
+    for (before_dir, after_dir) in [(true, true), (true, false), (false, true)] {
+        let mut old = named(2, 100, (7 << 48) | 99, 0x200, "deleted");
+        let mut new = named(3, 300, (8 << 48) | 99, 0x100, "new");
+        if before_dir {
+            old[52] = 0x10;
+        }
+        if after_dir {
+            new[68] = 0x10;
+        }
+        let mut ids = HashMap::new();
+        state()
+            .parse_page(&page(300, &[old]), 100, 500, &mut ids, &RUNNING)
+            .unwrap();
+        assert!(
+            state()
+                .parse_page(&page(500, &[new]), 300, 500, &mut ids, &RUNNING)
+                .is_err()
+        );
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Read an existing NTFS change journal. A gap or reset requires a fresh MFT scan.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
@@ -104,7 +104,7 @@ fn collect(
         &mut request[..size_of::<READ_USN_JOURNAL_DATA_V0>()]
     };
 
-    let mut ids = HashSet::new();
+    let mut ids = HashMap::new();
     let mut buffer = vec![0; 256 * 1024];
     let mut start = from.next_usn;
     while start < to.next_usn {
@@ -117,7 +117,7 @@ fn collect(
 
     // StartUsn == 0 means “first available”. A concurrent trim can silently skip records.
     query(volume, cancel)?.validate(from, to)?;
-    let mut slots: Vec<_> = ids.into_iter().collect();
+    let mut slots: Vec<_> = ids.into_keys().collect();
     slots.sort_unstable();
     check_cancel(cancel)?;
     Ok(slots)
