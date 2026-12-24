@@ -39,8 +39,13 @@ fn utf16(text: &str) -> Vec<u8> {
 }
 
 fn link(text: &str, namespace: u8, parent: i64) -> Vec<u8> {
+    link_with_sequence(text, namespace, parent, SEQUENCE)
+}
+
+fn link_with_sequence(text: &str, namespace: u8, parent: i64, sequence: u16) -> Vec<u8> {
     let mut value = vec![0; 66];
     put(&mut value, 0, reference(parent));
+    put(&mut value, 6, sequence.to_le_bytes());
     value[64] = text.encode_utf16().count() as u8;
     value[65] = namespace;
     value.extend(utf16(text));
@@ -384,6 +389,145 @@ fn fragmented_mft_and_bulk_lookups_agree() -> Result<()> {
     Ok(())
 }
 
+// A complete, single-run image. Parent validation should never need to look
+// up a child or parent through FSCTL, even when the reference is invalid.
+fn simple_scan(setup: impl FnOnce(&mut Disk)) -> Result<Vec<Entry>> {
+    let mut disk = Disk::new(512, 1024, 512);
+    disk.set(
+        0,
+        1,
+        [
+            name("$MFT"),
+            extent(DATA, 25600, 25600, 0, 49, &[0x11, 50, 40]),
+        ],
+    );
+    disk.set(5, 3, [name(".")]);
+    setup(&mut disk);
+    for id in 0..disk.count {
+        if !disk.records.contains_key(&id) {
+            disk.set(id, 0, []);
+        }
+        let pos = 40 * disk.sector + id as usize * disk.size;
+        disk.bytes[pos..pos + disk.size].copy_from_slice(&disk.records[&id]);
+    }
+    let result = disk.read();
+    assert_eq!(disk.requests, [0]);
+    result
+}
+
+#[test]
+fn full_scan_checks_reused_directories_in_either_order() -> Result<()> {
+    for child in [17, 19] {
+        let scan = |sequence: u16| {
+            simple_scan(|disk| {
+                disk.set(18, 3, [name("parent")]);
+                put(disk.edit(18), 16, sequence.to_le_bytes());
+                disk.set(child, 1, [link("child", 1, 18)]);
+            })
+        };
+        assert_eq!(scan(SEQUENCE)?.len(), 4);
+        assert_eq!(scan(0)?.len(), 4); // Unknown directory sequence.
+        let err = scan(SEQUENCE + 1).unwrap_err();
+        assert!(err.to_string().contains("sequences for directory 18"));
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_sequences_cannot_erase_conflicting_child_references() -> Result<()> {
+    for parent in [16, 20] {
+        let scan = |last| {
+            simple_scan(|disk| {
+                disk.set(parent, 3, [name("parent")]);
+                put(disk.edit(parent), 16, 0_u16.to_le_bytes());
+                disk.set(17, 1, [link("first", 1, parent)]);
+                disk.set(18, 1, [link_with_sequence("unknown", 1, parent, 0)]);
+                disk.set(19, 3, [link_with_sequence("last", 1, parent, last)]);
+            })
+        };
+        assert_eq!(scan(SEQUENCE)?.len(), 6);
+        assert!(scan(1).unwrap_err().to_string().contains("Conflicting"));
+    }
+    Ok(())
+}
+
+#[test]
+fn full_scan_requires_named_directories_even_for_unknown_sequences() {
+    for parent in [16, 17, 18, 19, 0x8123_0000_0014] {
+        let err = simple_scan(|disk| {
+            disk.set(16, 0, [name("deleted")]);
+            disk.set(17, 1, [name("file")]);
+            disk.set(18, 3, [name("extension")]);
+            put(disk.edit(18), 32, reference(17));
+            disk.set(19, 3, []);
+            disk.edit(19)[18] = 0;
+            disk.set(20, 3, [name("same low DWORD")]);
+            disk.set(21, 1, [link_with_sequence("child", 1, parent, 0)]);
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("NTFS parent directory {parent}"))
+        );
+    }
+}
+
+#[test]
+fn full_scan_requires_root_and_checks_its_children() -> Result<()> {
+    let err = simple_scan(|disk| disk.set(5, 0, [])).unwrap_err();
+    assert!(err.to_string().contains("Missing NTFS root"));
+    let err = simple_scan(|disk| disk.set(5, 3, [link(".", 1, 17)])).unwrap_err();
+    assert!(err.to_string().contains("Invalid NTFS root parent"));
+    let entries = simple_scan(|disk| disk.set(5, 3, [link(".", 1, 0)]))?;
+    assert_eq!(entries[1].parent_id, 0);
+    // $MFT points to the root before the root itself has been read.
+    let err = simple_scan(|disk| {
+        disk.set(5, 3, [link_with_sequence(".", 1, 5, 0)]);
+        put(disk.edit(5), 16, 42_u16.to_le_bytes());
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("sequences for directory 5"));
+    let entries = simple_scan(|disk| put(disk.edit(5), 16, 0_u16.to_le_bytes()))?;
+    assert_eq!(entries[1].parent_id, 0);
+    Ok(())
+}
+
+#[test]
+fn full_scan_uses_only_the_preferred_link_including_extension_and_retry() -> Result<()> {
+    let mut disk = fragmented(512, 1024, 512);
+    // 18 is torn on disk and re-read via FSCTL. The name for 20 is in 21.
+    disk.use_record_sequence = true;
+    put(disk.edit(18), 16, 7_u16.to_le_bytes());
+    let set_links = |disk: &mut Disk, sequence| {
+        disk.set(
+            21,
+            1,
+            [
+                link("DOS~1", 2, 23),
+                link_with_sequence("chosen", 1, 18, sequence),
+                link("other", 3, 18),
+                resident(DATA, &[1, 2]),
+            ],
+        );
+        put(disk.edit(21), 32, reference(20));
+    };
+    set_links(&mut disk, 7);
+    let entries = disk.read()?;
+    let entry = entries.iter().find(|e| e.id == 20).unwrap();
+    assert_eq!((entry.name.as_str(), entry.parent_id), ("chosen", 18));
+    assert_eq!(disk.requests, [0, 15, 18, 19, 21]);
+    set_links(&mut disk, SEQUENCE);
+    assert!(
+        disk.read()
+            .unwrap_err()
+            .to_string()
+            .contains("sequences for directory 18")
+    );
+    // Journal batches are partial; they must not require a complete tree.
+    assert_eq!(disk.many(&[20])?[0], *entry);
+    Ok(())
+}
+
 #[test]
 fn stale_extensions_and_missing_listed_data_fail() {
     let mut disk = fragmented(512, 1024, 512);
@@ -418,9 +562,11 @@ fn crosses_four_mib_boundary_without_per_record_requests() -> Result<()> {
         ],
     );
     disk.set(5, 3, [name(".")]);
-    disk.set(4096, 1, [name("after block"), resident(DATA, &[7, 8])]);
+    disk.set(4096, 3, [name("after block")]);
     for id in 0..=4096 {
-        if !disk.records.contains_key(&id) {
+        if (16..4096).contains(&id) {
+            disk.set(id, 1, [link("child", 1, 4096), resident(DATA, &[7, 8])]);
+        } else if !disk.records.contains_key(&id) {
             disk.set(id, 0, []);
         }
         let pos = if id == 4096 {
@@ -431,12 +577,19 @@ fn crosses_four_mib_boundary_without_per_record_requests() -> Result<()> {
         disk.bytes[pos..pos + 1024].copy_from_slice(&disk.records[&id]);
     }
     let files = disk.read()?;
-    assert_eq!(files.len(), 3);
-    assert_eq!(
-        (files[2].id, files[2].size, files[2].name.as_str()),
-        (4096, 2, "after block")
+    assert_eq!(files.len(), 4083);
+    assert!(
+        files[2..4082]
+            .iter()
+            .all(|f| f.parent_id == 4096 && f.size == 2)
     );
+    let parent = files.last().unwrap();
+    assert_eq!((parent.id, parent.name.as_str()), (4096, "after block"));
     assert_eq!(disk.requests, [0]);
+    disk.bytes[10 * 4096 + 16] ^= 1;
+    let err = disk.read().unwrap_err();
+    assert!(err.to_string().contains("sequences for directory 4096"));
+    assert_eq!(disk.requests, [0, 0]);
     Ok(())
 }
 

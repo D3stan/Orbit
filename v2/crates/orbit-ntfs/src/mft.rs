@@ -24,6 +24,8 @@ const DATA: u32 = 0x80;
 const REPARSE_POINT: u32 = 0xc0;
 
 /// Stream one entry per named, in-use base record in file-number order.
+/// A directory may follow its children. Discard all emitted entries on error:
+/// conflicting sequences or missing parents can invalidate the scan late.
 pub fn read(
     drive: &str,
     cancel: &AtomicBool,
