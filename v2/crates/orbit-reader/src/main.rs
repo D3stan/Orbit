@@ -3,6 +3,18 @@
 use std::process::ExitCode;
 
 #[cfg(windows)]
+fn journal_error(error: anyhow::Error) -> anyhow::Error {
+    use orbit_ntfs::journal::Churn;
+    use orbit_reader::JournalChurn;
+    match error.downcast_ref::<Churn>() {
+        Some(Churn::Trimmed) => JournalChurn::Trimmed.into(),
+        Some(Churn::TooManyChanges) => JournalChurn::TooManyChanges.into(),
+        Some(Churn::DirectoryReused) => JournalChurn::DirectoryReused.into(),
+        None => error,
+    }
+}
+
+#[cfg(windows)]
 fn main() -> ExitCode {
     use orbit_ntfs::Session;
     use orbit_reader::worker::{Metadata, run};
@@ -12,7 +24,9 @@ fn main() -> ExitCode {
         Ok(Metadata {
             session: Session::open_volume(mount)?,
             capture: Session::capture,
-            changed: Session::changed,
+            changed: |device, from, to, cancel| {
+                device.changed(from, to, cancel).map_err(journal_error)
+            },
             read: Session::read,
             read_many: Session::read_many,
         })
@@ -25,4 +39,22 @@ fn main() -> ExitCode {
 #[cfg(not(windows))]
 fn main() -> ExitCode {
     ExitCode::FAILURE
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_known_replay_errors_become_churn() {
+    use orbit_ntfs::journal::Churn;
+    use orbit_reader::JournalChurn;
+    for (cause, expected) in [
+        (Churn::Trimmed, JournalChurn::Trimmed),
+        (Churn::TooManyChanges, JournalChurn::TooManyChanges),
+        (Churn::DirectoryReused, JournalChurn::DirectoryReused),
+    ] {
+        let error = journal_error(anyhow::Error::new(cause).context("arbitrary worker text"));
+        assert_eq!(error.downcast_ref::<JournalChurn>(), Some(&expected));
+        assert!(!error.to_string().contains("arbitrary"));
+    }
+    let invalid = journal_error(anyhow::anyhow!("NTFS directory slot reused"));
+    assert!(!invalid.is::<JournalChurn>());
 }

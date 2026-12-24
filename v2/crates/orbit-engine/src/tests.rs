@@ -33,6 +33,9 @@ struct Mock {
     windows: Vec<(i64, i64)>,
     reads: usize,
     expired: usize,
+    churn: Option<JournalChurn>,
+    tree_races: usize,
+    reread_race: bool,
     dirty: Vec<i64>,
     changes: Vec<Entry>,
     disconnected: bool,
@@ -52,12 +55,18 @@ impl Reader for Mock {
             self.expired -= 1;
             return Err(JournalUnavailable.into());
         }
+        if let Some(reason) = &self.churn {
+            return Err((*reason).into());
+        }
         Ok(self.dirty.clone())
     }
 
     fn read_many(&mut self, ids: &[i64], _: &AtomicBool) -> Result<Vec<Entry>> {
         assert_eq!(ids, self.dirty);
         ensure!(!self.disconnected, "Reader disconnected");
+        if std::mem::take(&mut self.reread_race) {
+            return Err(TreeChanged.into());
+        }
         Ok(self.changes.clone())
     }
 
@@ -65,6 +74,10 @@ impl Reader for Mock {
         self.reads += 1;
         emit(record(ROOT, 0))?;
         emit(record(42, 30))?;
+        if self.tree_races > 0 {
+            self.tree_races -= 1;
+            return Err(TreeChanged.into());
+        }
         emit(record(43, 10))
     }
 }
@@ -260,6 +273,104 @@ fn failed_reconciliation_rolls_back_and_retry_is_bounded() -> Result<()> {
     run(&mut db, &mut r, true)?;
     assert_eq!(r.reads, 4);
     assert_eq!(writer::checkpoint(&db)?, Some(at(90)));
+    Ok(())
+}
+
+#[test]
+fn repeated_churn_saves_only_a_first_validated_tree_then_forces_a_clean_refresh() -> Result<()> {
+    for reason in [
+        JournalChurn::Trimmed,
+        JournalChurn::TooManyChanges,
+        JournalChurn::DirectoryReused,
+    ] {
+        let mut db = Connection::open_in_memory()?;
+        let mut reader = Mock {
+            cursors: [at(10), at(20), at(30), at(40), at(50)].into(),
+            churn: Some(reason),
+            ..Mock::default()
+        };
+        run(&mut db, &mut reader, false)?;
+        assert_eq!(reader.reads, 2);
+        assert_eq!(reader.windows, [(10, 20), (30, 40)]);
+        assert_eq!(writer::checkpoint(&db)?, None);
+        let summary = catalog::summary(&db)?;
+        assert!(summary.estimated && summary.journal);
+        assert_eq!((summary.bytes, summary.files, summary.skipped), (40, 2, 0));
+        reader.churn = None;
+        reader.cursors = [at(60), at(70)].into();
+        run(&mut db, &mut reader, false)?;
+        assert_eq!(reader.reads, 3);
+        assert_eq!(writer::checkpoint(&db)?, Some(at(70)));
+        assert!(!catalog::summary(&db)?.estimated);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_confirmed_churn_on_the_same_volume_permits_an_estimate() -> Result<()> {
+    for last in [
+        at(1),
+        Cursor {
+            serial: 8,
+            ..at(50)
+        },
+        Cursor {
+            journal_id: 9,
+            ..at(50)
+        },
+    ] {
+        let mut db = Connection::open_in_memory()?;
+        let mut reader = Mock {
+            cursors: [at(10), at(20), at(30), at(40), last].into(),
+            churn: Some(JournalChurn::DirectoryReused),
+            ..Mock::default()
+        };
+        assert!(run(&mut db, &mut reader, false).is_err());
+        assert!(catalog::summary(&db).is_err());
+    }
+    let mut db = Connection::open_in_memory()?;
+    let mut reader = Mock {
+        cursors: [at(10), at(20), at(30), at(40), at(50)].into(),
+        expired: 2,
+        ..Mock::default()
+    };
+    assert!(run(&mut db, &mut reader, false).is_err());
+    assert!(catalog::summary(&db).is_err());
+    Ok(())
+}
+
+#[test]
+fn verified_tree_races_can_restart_once_but_partial_reads_never_become_estimates() -> Result<()> {
+    for races in [1, 2] {
+        let mut db = Connection::open_in_memory()?;
+        let mut reader = Mock {
+            cursors: [at(10), at(20), at(30)].into(),
+            tree_races: races,
+            ..Mock::default()
+        };
+        let result = run(&mut db, &mut reader, false);
+        assert_eq!(reader.reads, 2);
+        if races == 1 {
+            result?;
+            assert_eq!(writer::checkpoint(&db)?, Some(at(30)));
+            assert_eq!(catalog::summary(&db)?.bytes, 40);
+        } else {
+            assert!(result.unwrap_err().is::<TreeChanged>());
+            assert!(catalog::summary(&db).is_err());
+        }
+    }
+    let mut db = seeded()?;
+    let mut reader = Mock {
+        cursors: [at(20), at(30), at(40)].into(),
+        dirty: vec![42],
+        reread_race: true,
+        changes: vec![record(42, 100)],
+        ..Mock::default()
+    };
+    run(&mut db, &mut reader, false)?;
+    assert_eq!(reader.reads, 1);
+    assert_eq!(writer::checkpoint(&db)?, Some(at(40)));
+    assert_eq!(catalog::summary(&db)?.bytes, 110);
     Ok(())
 }
 

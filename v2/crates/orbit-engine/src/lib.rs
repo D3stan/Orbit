@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use orbit_core::{Cursor, Entry, Summary, folder};
 use orbit_index::{catalog, storage, writer};
-use orbit_reader::{Client, JournalUnavailable, require_unprivileged};
+use orbit_reader::{Client, JournalChurn, JournalUnavailable, TreeChanged, require_unprivileged};
 use rusqlite::Connection;
 use std::{
     cell::RefCell,
@@ -136,18 +136,19 @@ fn open_for_scan(volume: &str, fast: bool) -> Result<(File, Connection)> {
 // An expired journal can be recovered with one new baseline. A failed file
 // read must instead bubble up so that no partial result can become a deletion.
 #[derive(Debug)]
-struct Rebuild;
+struct Rebuild(String);
 
 impl std::fmt::Display for Rebuild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The journal changed during the scan. Retry when disk activity slows.")
+        f.write_str(&self.0)
     }
 }
 impl std::error::Error for Rebuild {}
 
 fn journal_error(error: anyhow::Error) -> anyhow::Error {
-    if error.is::<JournalUnavailable>() {
-        error.context(Rebuild)
+    if error.is::<JournalUnavailable>() || error.is::<JournalChurn>() {
+        let reason = error.to_string();
+        error.context(Rebuild(reason))
     } else {
         error
     }
@@ -162,16 +163,21 @@ fn delta(
     let to = reader.capture(cancel).map_err(journal_error)?;
     ensure!(
         to.serial == from.serial && to.journal_id == from.journal_id,
-        Rebuild
+        Rebuild("The volume or NTFS journal changed. Start a new Fast scan.".into())
     );
     ensure!(
-        from.next_usn >= 0
-            && to.next_usn >= from.next_usn
-            && to.next_usn - from.next_usn <= MAX_SPAN,
-        Rebuild
+        from.next_usn >= 0 && to.next_usn >= from.next_usn,
+        Rebuild("The NTFS journal moved backwards. Start a new Fast scan.".into())
     );
+    if to.next_usn - from.next_usn > MAX_SPAN {
+        return Err(
+            anyhow::Error::new(JournalChurn::TooManyChanges).context(Rebuild(
+                "The NTFS journal interval exceeded 256 MiB.".into(),
+            )),
+        );
+    }
     let ids = reader.changed(from, to, cancel).map_err(journal_error)?;
-    ensure!(ids.len() <= MAX_CHANGES, Rebuild);
+    ensure!(ids.len() <= MAX_CHANGES, "Oversized reader response");
     ensure!(
         ids.windows(2).all(|pair| pair[0] < pair[1]),
         "Reader returned unordered or duplicate journal slots"
@@ -220,18 +226,18 @@ fn scan_ntfs(
                 }
                 progress("Rechecking directory tree", 0);
             }
-            Err(error) if error.is::<Rebuild>() => {
+            Err(error) if error.is::<Rebuild>() || error.is::<TreeChanged>() => {
                 check(cancel)?;
-                progress("Journal unavailable or reset. Rebuilding", 0);
+                progress(&format!("{error} Rebuilding the index"), 0);
             }
             Err(error) => return Err(error),
         }
     }
-    match baseline(db, volume, reader, cancel, progress) {
-        Err(e) if e.is::<Rebuild>() => {
+    match baseline(db, volume, reader, cancel, progress, false) {
+        Err(e) if e.is::<Rebuild>() || e.is::<TreeChanged>() => {
             check(cancel)?;
-            progress("Journal changed during scan. Retrying once", 0);
-            baseline(db, volume, reader, cancel, progress)
+            progress(&format!("{e} Retrying once"), 0);
+            baseline(db, volume, reader, cancel, progress, true)
         }
         result => result,
     }
@@ -243,21 +249,23 @@ fn baseline(
     reader: &mut impl Reader,
     cancel: &AtomicBool,
     progress: &mut Progress<'_>,
+    final_attempt: bool,
 ) -> Result<()> {
     check(cancel)?;
     let start = reader.capture(cancel).map_err(|error| {
         if error.is::<JournalUnavailable>() {
-            error.context("A readable USN journal is required for safe fast scans. Use a standard scan instead.")
+            let reason = error.to_string();
+            error.context(format!("Fast scan needs a readable USN journal. {reason} You can use Standard scan instead."))
         } else {
             error
         }
     })?;
     ensure!(start.next_usn >= 0, "Invalid journal cursor");
-    let reader = RefCell::new(reader);
     progress("Reading NTFS metadata", 0);
-    // The second closure executes after the first within the same transaction.
-    // A wrapped journal, cancellation, or partial read rolls back the full generation.
-    writer::reconcile(
+    // The writer invokes these closures sequentially in one transaction.
+    let reader = RefCell::new(reader);
+    let progress = RefCell::new(progress);
+    writer::reconcile_live(
         db,
         volume,
         start,
@@ -268,16 +276,44 @@ fn baseline(
                 emit(entry)?;
                 count += 1;
                 if count % 16_384 == 0 {
-                    progress("Reading NTFS metadata", count);
+                    progress.borrow_mut()("Reading NTFS metadata", count);
                 }
                 Ok(())
             })?;
             if count == 0 {
                 bail!("The metadata reader returned no files");
             }
-            progress("Reconciling changes", count);
+            progress.borrow_mut()("Reconciling changes", count);
             Ok(0)
         },
-        || delta(*reader.borrow_mut(), start, cancel),
+        || {
+            let mut session = reader.borrow_mut();
+            match delta(*session, start, cancel) {
+                Ok((changed, deleted, end)) => {
+                    progress.borrow_mut()("Building index", 0);
+                    Ok(writer::Replay::Complete {
+                        changed,
+                        deleted,
+                        end,
+                    })
+                }
+                Err(error) if final_attempt && error.is::<JournalChurn>() => {
+                    // No delta has touched the staged tree. Verify the session
+                    // is still live on this same volume and journal before
+                    // asking the writer for a first-scan-only local estimate.
+                    check(cancel)?;
+                    let current = session.capture(cancel)?;
+                    ensure!(
+                        current.serial == start.serial
+                            && current.journal_id == start.journal_id
+                            && current.next_usn >= start.next_usn,
+                        "The volume or journal changed. No estimate was saved."
+                    );
+                    progress.borrow_mut()(&format!("{error} Checking the file table"), 0);
+                    Ok(writer::Replay::Busy)
+                }
+                Err(error) => Err(error),
+            }
+        },
     )
 }
