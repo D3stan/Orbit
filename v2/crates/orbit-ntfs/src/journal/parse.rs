@@ -44,8 +44,6 @@ const NON_STRUCTURAL: u32 = USN_REASON_CLOSE
 
 pub(super) struct Evidence {
     pub slot: JournalSlot,
-    // Only named records supply a type, and only within one generation.
-    named_directory: Option<bool>,
 }
 
 impl Evidence {
@@ -57,7 +55,6 @@ impl Evidence {
                 last: sequence,
                 ..JournalSlot::default()
             },
-            named_directory: None,
         }
     }
 
@@ -70,11 +67,11 @@ impl Evidence {
             slot.reused = true;
             slot.last = sequence;
             slot.deleted = false;
-            self.named_directory = None;
+            slot.last_directory = None;
         }
         if let Some(directory) = directory {
-            slot.ambiguous |= self.named_directory.is_some_and(|prior| prior != directory);
-            self.named_directory = Some(directory);
+            slot.ambiguous |= slot.last_directory.is_some_and(|prior| prior != directory);
+            slot.last_directory = Some(directory);
             slot.directory |= directory;
         }
         // Reasons can accumulate through CLOSE, including CREATE | DELETE for

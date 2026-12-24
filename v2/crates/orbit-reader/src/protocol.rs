@@ -13,6 +13,8 @@ pub(crate) const MAX_ENTRIES: usize = 512;
 // One complete journal reply is the largest frame: opcode, then a record
 // number, two sequences and a flag byte per slot. No native struct padding.
 const SLOT_BYTES: usize = 8 + 2 + 2 + 1;
+const LAST_TYPE_KNOWN: u8 = 0x20;
+const LAST_DIRECTORY: u8 = 0x40;
 const MAX_PAYLOAD: usize = 1 + MAX_IDS * SLOT_BYTES;
 
 pub(crate) fn drive(value: &str) -> Result<String> {
@@ -55,10 +57,18 @@ pub(crate) fn check_slots(slots: &[JournalSlot]) -> Result<()> {
         // a regression or an unknown sequence must never look conclusive.
         let unknown = slot.first == 0 || slot.last == 0;
         let wrapped = slot.reused && slot.last <= slot.first;
+        // Without reuse, a directory observation belongs to the final generation.
+        // A later named file in that generation must have marked it ambiguous.
+        let consistent_type = match slot.last_directory {
+            Some(true) => slot.directory,
+            Some(false) => !slot.directory || slot.reused || slot.ambiguous,
+            None => !slot.directory || slot.reused,
+        };
         ensure!(
             (slot.first == slot.last || slot.reused)
                 && (!(unknown || wrapped) || slot.ambiguous)
-                && (!slot.deleted || slot.structural),
+                && (!slot.deleted || slot.structural)
+                && consistent_type,
             "Inconsistent NTFS journal evidence"
         );
     }
@@ -152,12 +162,18 @@ impl Packet {
                     out.extend(slot.id.to_le_bytes());
                     out.extend(slot.first.to_le_bytes());
                     out.extend(slot.last.to_le_bytes());
+                    let last_type = match slot.last_directory {
+                        None => 0,
+                        Some(false) => LAST_TYPE_KNOWN,
+                        Some(true) => LAST_TYPE_KNOWN | LAST_DIRECTORY,
+                    };
                     out.push(
                         u8::from(slot.directory)
                             | (u8::from(slot.reused) << 1)
                             | (u8::from(slot.deleted) << 2)
                             | (u8::from(slot.ambiguous) << 3)
-                            | (u8::from(slot.structural) << 4),
+                            | (u8::from(slot.structural) << 4)
+                            | last_type,
                     );
                 }
             }
@@ -258,12 +274,18 @@ impl Packet {
                     let first = u16::from_le_bytes(take(&mut data)?);
                     let last = u16::from_le_bytes(take(&mut data)?);
                     let [flags] = take(&mut data)?;
-                    ensure!(flags & !0x1f == 0, "Invalid NTFS journal flags");
+                    let known = flags & LAST_TYPE_KNOWN != 0;
+                    let last_directory = flags & LAST_DIRECTORY != 0;
+                    ensure!(
+                        flags & 0x80 == 0 && (known || !last_directory),
+                        "Invalid NTFS journal flags"
+                    );
                     slots.push(JournalSlot {
                         id,
                         first,
                         last,
                         directory: flags & 1 != 0,
+                        last_directory: known.then_some(last_directory),
                         reused: flags & 2 != 0,
                         deleted: flags & 4 != 0,
                         ambiguous: flags & 8 != 0,
@@ -484,6 +506,7 @@ mod tests {
                 first: 1,
                 last: u16::MAX,
                 directory: true,
+                last_directory: Some(true),
                 reused: true,
                 deleted: true,
                 ambiguous: false,
@@ -572,6 +595,7 @@ mod tests {
                 id: MAX_ID,
                 first: u16::MAX,
                 last: 1,
+                last_directory: Some(false),
                 reused: true,
                 deleted: true,
                 ambiguous: true,
@@ -584,8 +608,39 @@ mod tests {
         assert_eq!(frame[4], 7);
         assert_eq!(frame[4 + SLOT_BYTES], 0x08);
         assert_eq!(frame[4 + 2 * SLOT_BYTES], 0x0b);
-        assert_eq!(&frame[frame.len() - 5..], &[0xff, 0xff, 1, 0, 0x1e]);
+        assert_eq!(&frame[frame.len() - 5..], &[0xff, 0xff, 1, 0, 0x3e]);
         assert_eq!(receive(&frame)?, packet);
+        Ok(())
+    }
+
+    #[test]
+    fn v4_preserves_the_final_type_independently_of_earlier_directories() -> Result<()> {
+        for (last_directory, flags) in [(None, 0x03), (Some(false), 0x23), (Some(true), 0x63)] {
+            let packet = Packet::Slots(vec![JournalSlot {
+                id: 7,
+                first: 1,
+                last: 2,
+                directory: true,
+                last_directory,
+                reused: true,
+                ..Default::default()
+            }]);
+            let frame = packet.encode()?;
+            assert_eq!(frame.len(), 5 + SLOT_BYTES);
+            assert_eq!(frame[4 + SLOT_BYTES], flags);
+            assert_eq!(receive(&frame)?, packet);
+        }
+        // A contradictory named record within one generation retains both observations.
+        let packet = Packet::Slots(vec![JournalSlot {
+            id: 7,
+            first: 1,
+            last: 1,
+            directory: true,
+            last_directory: Some(false),
+            ambiguous: true,
+            ..Default::default()
+        }]);
+        assert_eq!(receive(&packet.encode()?)?, packet);
         Ok(())
     }
 
@@ -596,16 +651,22 @@ mod tests {
             (MAX_ID + 1, 1, 1, 0),
             (1, 0, 0, 0), // Unknown without ambiguity.
             (1, 0, 2, 2),
-            (1, 1, 2, 0), // Missing reuse flag.
-            (1, 1, 2, 8), // Ambiguity does not erase reuse.
-            (1, 2, 1, 2), // Regression without ambiguity.
-            (1, 2, 2, 2), // Wrap back to the first generation.
-            (1, 1, 1, 4), // Delete is a structural change.
+            (1, 1, 2, 0),    // Missing reuse flag.
+            (1, 1, 2, 8),    // Ambiguity does not erase reuse.
+            (1, 2, 1, 2),    // Regression without ambiguity.
+            (1, 2, 2, 2),    // Wrap back to the first generation.
+            (1, 1, 1, 4),    // Delete is a structural change.
+            (1, 1, 1, 0x01), // A directory record supplies a type without reuse.
+            (1, 1, 1, 0x09), // Ambiguity cannot erase a named record.
+            (1, 1, 1, 0x21), // A contradictory file requires ambiguity or reuse.
+            (1, 1, 2, 0x62), // A final directory requires aggregate directory evidence.
         ] {
             let slot = JournalSlot {
                 id,
                 first,
                 last,
+                directory: flags & 1 != 0,
+                last_directory: (flags & 0x20 != 0).then_some(flags & 0x40 != 0),
                 reused: flags & 2 != 0,
                 deleted: flags & 4 != 0,
                 ambiguous: flags & 8 != 0,
@@ -633,9 +694,10 @@ mod tests {
         for len in 1..SLOT_BYTES {
             assert!(Packet::decode(&frame[4..5 + len]).is_err());
         }
-        for reserved in [0x20, 0x40, 0x80] {
+        // Directory without a known type, or a reserved bit.
+        for invalid in [0x40, 0x41, 0x80] {
             let mut malformed = frame.clone();
-            *malformed.last_mut().unwrap() |= reserved;
+            *malformed.last_mut().unwrap() |= invalid;
             assert!(receive(&malformed).is_err());
         }
         for id in [slot.id, slot.id - 1] {
