@@ -27,6 +27,7 @@ fn main() -> Result<()> {
             let status = Command::new(env::current_exe()?)
                 .arg("--private-child")
                 .arg(sandbox.path())
+                .env_remove("ORBIT_STORE_DIR")
                 .env_remove("ORBIT_V2_INDEX_DIR")
                 .env("LOCALAPPDATA", sandbox.path())
                 .status();
@@ -45,7 +46,9 @@ fn main() -> Result<()> {
 fn scan(dir: &Path) -> Result<()> {
     let volume = "C:";
     ensure!(
-        storage::location()? == dir.join("Orbit/v2/Indexes") && !dir.join("Orbit").try_exists()?,
+        storage::index_override()?.is_none()
+            && storage::location()? == dir.join("Orbit/Data/Indexes")
+            && !dir.join("Orbit").try_exists()?,
         "Expected a new isolated index"
     );
     let verified = pairing::verify_reader()?;

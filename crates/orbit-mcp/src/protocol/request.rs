@@ -1,4 +1,4 @@
-//! Decode JSON with v1's nesting bound. serde_json::Value alone silently keeps
+//! Decode JSON with bounded nesting. serde_json::Value alone silently keeps
 //! the last duplicate key, which would make request validation ambiguous.
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Deserializer, Map, Value};

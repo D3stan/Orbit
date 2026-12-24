@@ -38,15 +38,60 @@ pub fn normalize(volume: &str) -> Result<String> {
     Ok(result)
 }
 
-fn configured_location() -> Result<(PathBuf, bool)> {
-    let (dir, default) = if let Some(path) = env::var_os("ORBIT_V2_INDEX_DIR") {
-        (PathBuf::from(path), false)
-    } else {
-        let base = env::var_os("LOCALAPPDATA").context("LOCALAPPDATA unavailable")?;
-        (PathBuf::from(base).join("Orbit/v2/Indexes"), true)
+/// Return only an explicit override so other processes can inherit the same store.
+pub fn index_override() -> Result<Option<PathBuf>> {
+    let Some(path) = env::var_os("ORBIT_STORE_DIR").or_else(|| env::var_os("ORBIT_V2_INDEX_DIR"))
+    else {
+        return Ok(None);
     };
+    let dir = PathBuf::from(path);
     ensure!(dir.is_absolute(), "Index directory must be absolute");
-    Ok((dir, default))
+    Ok(Some(dir))
+}
+
+// Inspect one component at a time. A redirect, file or inaccessible directory
+// must not make an existing store look absent and start a second one.
+fn existing_directory(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(metadata.is_dir(), "Expected an index directory");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Index paths cannot include reparse points"
+        );
+    }
+    Ok(true)
+}
+
+fn default_location(base: &Path) -> Result<PathBuf> {
+    ensure!(base.is_absolute(), "LOCALAPPDATA must be absolute");
+    let orbit = base.join("Orbit");
+    if existing_directory(&orbit)? {
+        // Keep the previous Rust store in place for all roots, even on a new scan.
+        for name in ["v2", "Data"] {
+            let parent = orbit.join(name);
+            let dir = parent.join("Indexes");
+            if existing_directory(&parent)? && existing_directory(&dir)? {
+                return Ok(dir);
+            }
+        }
+    }
+    Ok(orbit.join("Data").join("Indexes"))
+}
+
+fn configured_location() -> Result<(PathBuf, bool)> {
+    if let Some(dir) = index_override()? {
+        return Ok((dir, false));
+    }
+    let base = env::var_os("LOCALAPPDATA").context("LOCALAPPDATA unavailable")?;
+    Ok((default_location(Path::new(&base))?, true))
 }
 
 pub fn location() -> Result<PathBuf> {
@@ -57,16 +102,22 @@ pub fn location() -> Result<PathBuf> {
 /// Create the default directory with private inheritance from the outset.
 /// Standard-only overrides may use other filesystems and are user-managed.
 pub fn prepare_standard_index() -> Result<()> {
+    standard_directory().map(drop)
+}
+
+fn standard_directory() -> Result<PathBuf> {
     let (dir, default) = configured_location()?;
     #[cfg(windows)]
     if default {
-        return private::prepare(&dir, true).context(
-            "Cannot prepare the private Orbit index. Check the folder permissions or set ORBIT_V2_INDEX_DIR to a dedicated directory.",
-        );
+        private::prepare(&dir, true).context(
+            "Cannot prepare the private Orbit index. Check the folder permissions or set ORBIT_STORE_DIR to a dedicated directory.",
+        )?;
+        return Ok(dir);
     }
     #[cfg(not(windows))]
     let _ = default;
-    Ok(fs::create_dir_all(dir)?)
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// Check the destination before opening even the scan lock. Only the default
@@ -100,9 +151,14 @@ fn database_name(key: &str) -> String {
     format!("{:x}.sqlite", Sha256::digest(key.as_bytes()))
 }
 
+/// Derive the SQLite file name without consulting the configured store.
+pub fn file_name_for(volume: &str) -> Result<String> {
+    Ok(database_name(&normalize(volume)?))
+}
+
 pub fn file_for(volume: &str) -> Result<PathBuf> {
-    let key = normalize(volume)?;
-    Ok(location()?.join(database_name(&key)))
+    let name = file_name_for(volume)?;
+    Ok(location()?.join(name))
 }
 
 enum Access {
@@ -137,12 +193,11 @@ fn connect(path: &Path, access: Access) -> Result<Connection> {
 }
 
 pub fn open(volume: &str, writable: bool) -> Result<Connection> {
-    let path = file_for(volume)?;
     if writable {
-        prepare_standard_index()?;
-        connect(&path, Access::Standard)
+        let name = file_name_for(volume)?;
+        connect(&standard_directory()?.join(name), Access::Standard)
     } else {
-        connect(&path, Access::Query)
+        connect(&file_for(volume)?, Access::Query)
     }
 }
 
@@ -171,7 +226,7 @@ pub fn roots() -> Result<Vec<String>> {
         };
         if let Ok(root) = db.query_row("SELECT root FROM meta LIMIT 1", [], |r| {
             r.get::<_, String>(0)
-        }) && file_for(&root).is_ok_and(|p| p == path)
+        }) && file_name_for(&root).is_ok_and(|name| entry.file_name() == name.as_str())
         {
             roots.push(root);
         }
@@ -185,13 +240,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn existing_store_wins_and_invalid_paths_do_not_trigger_a_fallback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path();
+        let fresh = base.join("Orbit/Data/Indexes");
+        let prior = base.join("Orbit/v2/Indexes");
+        assert!(default_location(Path::new("relative")).is_err());
+        assert_eq!(default_location(base)?, fresh);
+        assert!(!base.join("Orbit").try_exists()?);
+        fs::create_dir_all(base.join("Orbit/Indexes"))?;
+        fs::create_dir_all(prior.parent().unwrap())?;
+        assert_eq!(default_location(base)?, fresh);
+        fs::write(&prior, b"blocked")?;
+        assert!(default_location(base).is_err());
+        assert!(!base.join("Orbit/Data").try_exists()?);
+        fs::remove_file(&prior)?;
+        fs::create_dir(&prior)?;
+        assert_eq!(default_location(base)?, prior);
+        fs::create_dir_all(&fresh)?;
+        assert_eq!(default_location(base)?, prior);
+        Ok(())
+    }
+
+    #[test]
     fn windows_roots_and_case_sensitive_siblings() {
         assert_eq!(normalize("c:/").unwrap(), "C:");
         assert_eq!(
             normalize(r"d:\Projects\.\test\..\Foo\").unwrap(),
             r"D:\Projects\Foo"
         );
-        assert_ne!(file_for(r"C:\Case").unwrap(), file_for(r"C:\case").unwrap());
+        assert_ne!(
+            file_name_for(r"C:\Case").unwrap(),
+            file_name_for(r"C:\case").unwrap()
+        );
         for bad in [
             "",
             "a",

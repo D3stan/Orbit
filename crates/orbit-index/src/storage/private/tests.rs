@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::{Access, connect};
+use crate::storage::{Access, connect, default_location};
 
 // The system temp directory itself can be shared. Exercise the entire
 // application-owned suffix under an isolated temporary root.
@@ -35,7 +35,8 @@ fn rejects_redirect_and_ambiguous_path_syntax() {
 #[test]
 fn creates_only_default_suffix_and_accepts_real_sqlite_sidecars() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let dir = temp.path().join("Orbit/v2/Indexes");
+    let dir = default_location(temp.path())?;
+    assert_eq!(dir, temp.path().join("Orbit/Data/Indexes"));
     assert!(in_sandbox(&dir, false).is_err());
     assert!(!temp.path().join("Orbit").exists());
     in_sandbox(&dir, true)?;
@@ -64,7 +65,7 @@ fn creates_only_default_suffix_and_accepts_real_sqlite_sidecars() -> Result<()> 
 #[test]
 fn rejects_hard_links_and_directories_for_every_index_file_type() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let dir = temp.path().join("Orbit/v2/Indexes");
+    let dir = default_location(temp.path())?;
     in_sandbox(&dir, true)?;
     let outside = temp.path().join("outside");
     for suffix in [
@@ -98,7 +99,8 @@ fn refuses_junction_before_creating_children() -> Result<()> {
         .args(["/d", "/c", "mklink", "/J", "Orbit", "target"])
         .output()?;
     assert!(output.status.success(), "{output:?}");
-    let dir = temp.path().join("Orbit/v2/Indexes");
+    assert!(default_location(temp.path()).is_err());
+    let dir = temp.path().join("Orbit/Data/Indexes");
     assert!(in_sandbox(&dir, true).is_err());
     assert_eq!(fs::read_dir(target)?.count(), 0);
     fs::remove_dir(temp.path().join("Orbit"))?;

@@ -151,7 +151,7 @@ fn index_name(name: &str) -> bool {
 pub(super) fn prepare(dir: &Path, default: bool) -> Result<()> {
     check_drive(local_path(dir)?)?;
     let user = security::current_user()?;
-    // Only the fixed Orbit/v2/Indexes suffix may be missing. Walk the
+    // Only the three application-owned directories may be missing. Walk the
     // existing path to LOCALAPPDATA or the override's parent first.
     let base = dir
         .ancestors()
@@ -166,9 +166,9 @@ pub(super) fn prepare(dir: &Path, default: bool) -> Result<()> {
 
 fn prepare_directory(dir: &Path, default: bool, user: &str) -> Result<()> {
     if default {
-        let v2 = dir.parent().context("Missing v2 directory")?;
-        let orbit = v2.parent().context("Missing Orbit directory")?;
-        for path in [orbit, v2] {
+        let data = dir.parent().context("Missing data directory")?;
+        let orbit = data.parent().context("Missing Orbit directory")?;
+        for path in [orbit, data] {
             security::create_if_missing(path, user)?;
             check(path, Kind::Parent, user)?;
         }

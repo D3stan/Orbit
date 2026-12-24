@@ -1,4 +1,4 @@
-//! Keep the stream and update batch in sync with Bench/Program.cs.
+//! Deterministic synthetic entries and updates for the index benchmark.
 use anyhow::Result;
 use orbit_core::{Entry, ROOT};
 
@@ -133,7 +133,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_stream_and_updates_match_v1() -> Result<()> {
+    fn default_stream_and_updates_are_deterministic() -> Result<()> {
         let mut data = Dataset::new(100_000);
         assert_eq!((data.groups, data.direct, data.extra), (7687, 6534, 4));
         let mut count = 0;
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn maximum_stream_totals_match_v1() -> Result<()> {
+    fn maximum_stream_totals_are_deterministic() -> Result<()> {
         let mut data = Dataset::new(4_000_000);
         assert_eq!((data.groups, data.direct), (307687, 261534));
         let mut count = 0;

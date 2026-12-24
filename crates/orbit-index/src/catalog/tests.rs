@@ -1,6 +1,6 @@
 use super::*;
 
-// Core/Schema.cs, with synthetic rollups intentionally distinct from raw fields.
+// Synthetic rollups intentionally differ from the raw fields.
 fn fixture(db: &Connection) -> Result<()> {
     db.execute_batch(
         r"CREATE TABLE nodes(
