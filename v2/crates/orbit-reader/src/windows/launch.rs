@@ -1,5 +1,7 @@
 use super::*;
+use crate::protocol::Stage;
 use std::path::{Component, Path, PathBuf, Prefix};
+use windows_sys::Win32::Foundation::ERROR_CANCELLED;
 
 fn sibling(host: &Path) -> Result<PathBuf> {
     ensure!(
@@ -11,13 +13,20 @@ fn sibling(host: &Path) -> Result<PathBuf> {
     Ok(host.with_file_name("orbit-reader.exe"))
 }
 
+fn launch_error(error: io::Error) -> anyhow::Error {
+    if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+        anyhow::anyhow!("Administrator approval was cancelled")
+    } else {
+        diagnostic::io("Windows could not launch the elevated NTFS reader")(error)
+    }
+}
+
 #[cfg(not(test))]
 fn runas(path: PathBuf, args: String) -> Result<OwnedHandle> {
     use anyhow::Context;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::{
         Win32::{
-            Foundation::ERROR_CANCELLED,
             Storage::FileSystem::{
                 FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
             },
@@ -40,8 +49,12 @@ fn runas(path: PathBuf, args: String) -> Result<OwnedHandle> {
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&path)
-        .context("Cannot open orbit-reader.exe beside the Orbit executable")?;
-    let metadata = exe.metadata()?;
+        .map_err(diagnostic::io(
+            "Cannot open the local NTFS reader executable",
+        ))?;
+    let metadata = exe.metadata().map_err(diagnostic::io(
+        "Cannot verify the local NTFS reader executable",
+    ))?;
     ensure!(
         metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
         "Expected a local reader executable"
@@ -60,19 +73,16 @@ fn runas(path: PathBuf, args: String) -> Result<OwnedHandle> {
         ..Default::default()
     };
     unsafe {
+        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         ensure!(
-            CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0,
-            "Unable to initialize Windows elevation"
+            hr >= 0,
+            "Unable to initialize Windows elevation (HRESULT {hr:#010x})"
         );
         let result = success(ShellExecuteExW(&mut info));
         CoUninitialize();
-        if let Err(error) = result {
-            if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-                bail!("Administrator approval was cancelled");
-            }
-            return Err(error.into());
-        }
-        owned(info.hProcess).context("Windows did not return a reader process handle")
+        result.map_err(launch_error)?;
+        owned(info.hProcess)
+            .map_err(|_| anyhow::anyhow!("Windows did not return a reader process handle"))
     }
 }
 
@@ -91,7 +101,9 @@ pub(crate) fn launch(
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
     crate::require_unprivileged()?;
-    let path = sibling(&std::env::current_exe()?)?;
+    let path = sibling(
+        &std::env::current_exe().map_err(diagnostic::io("Cannot locate the Orbit executable"))?,
+    )?;
     let letter = drive.as_bytes()[0];
     ensure!(&volume_guid(letter)? == guid, "The selected volume changed");
     if let Some(Component::Prefix(p)) = path.components().next()
@@ -100,7 +112,9 @@ pub(crate) fn launch(
         volume::local_root(disk)?;
     }
     let nonce = nonce()?;
-    let pipe = Pipe::create(&nonce)?;
+    let pipe = Pipe::create(&nonce).map_err(diagnostic::transport(
+        "Cannot create the private NTFS reader pipe",
+    ))?;
     let args = format!("{nonce} {} {drive} {}", std::process::id(), guid.as_str());
     check_cancel(cancel)?;
 
@@ -112,7 +126,8 @@ pub(crate) fn launch(
         .spawn(move || {
             let _reader_lock = verified;
             let _ = tx.send(runas(path, args));
-        })?;
+        })
+        .map_err(diagnostic::io("Cannot start the NTFS reader launch thread"))?;
     let consent = Instant::now() + IO_TIMEOUT;
     let process = loop {
         check_cancel(cancel)?;
@@ -127,18 +142,54 @@ pub(crate) fn launch(
         }
     };
     let deadline = Instant::now() + Duration::from_secs(20);
-    pipe.accept(process.as_raw_handle(), cancel, deadline)?;
-    ensure!(
-        pipe.receive(cancel, deadline)? == Packet::Hello(letter),
-        "The reader does not match the selected drive or Orbit version"
-    );
-    check_cancel(cancel)?;
+    pipe.accept(process.as_raw_handle(), cancel, deadline)
+        .map_err(diagnostic::transport(
+            "Cannot connect to the elevated NTFS reader",
+        ))?;
+    handshake(&pipe, letter, cancel, deadline)?;
     Ok(pipe)
+}
+
+pub(crate) fn handshake(
+    pipe: &Pipe,
+    letter: u8,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
+    // Neither end proceeds until it has checked its peer. In particular, keep
+    // the worker connected while the desktop checks its process ID.
+    const STARTUP: &str = "NTFS reader startup handshake failed";
+    pipe.send_before(&Packet::Hello(letter), cancel, deadline)
+        .map_err(diagnostic::transport(STARTUP))?;
+    let response = pipe
+        .receive(cancel, deadline)
+        .map_err(diagnostic::transport(STARTUP))?;
+    check_cancel(cancel)?;
+    match response {
+        Packet::Hello(reply) if reply == letter => Ok(()),
+        Packet::Failure(stage @ (Stage::VerifyVolume | Stage::OpenVolume), code) => {
+            Err(diagnostic::failure(stage, code))
+        }
+        _ => bail!("The reader does not match the selected drive or Orbit version"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_and_launch_failures_are_distinct_and_bounded() {
+        let error = launch_error(io::Error::from_raw_os_error(ERROR_CANCELLED as i32));
+        assert_eq!(error.to_string(), "Administrator approval was cancelled");
+        let message = launch_error(io::Error::from_raw_os_error(5)).to_string();
+        assert!(message.contains("launch") && message.contains("Win32 5"));
+        let error = launch_error(io::Error::other(r"secret C:\users\private"));
+        assert_eq!(
+            format!("{error:#}"),
+            "Windows could not launch the elevated NTFS reader"
+        );
+    }
 
     #[test]
     fn only_a_fixed_local_sibling_can_be_launched() {

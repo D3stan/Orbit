@@ -1,6 +1,103 @@
 use super::*;
 use std::cell::Cell;
 
+#[test]
+fn startup_opens_the_selected_guid_once_and_leaves_a_ready_session() -> Result<()> {
+    let (server, worker) = test_pair()?;
+    let guid = VolumeGuid::parse(GUID)?;
+    let handle = thread::spawn(move || -> Result<()> {
+        let metadata = initialize(&worker, b'Q', &guid, resolve, |mount| {
+            assert_eq!(mount, format!(r"\\?\Volume{{{GUID}}}"));
+            Ok(mock())
+        })?;
+        serve(worker, DRIVE, guid, metadata, resolve)
+    });
+    windows::handshake(
+        &server,
+        b'Q',
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(3),
+    )?;
+    let mut client = mock_client(server)?;
+    assert_eq!(client.capture()?, CURSOR);
+    drop(client);
+    handle.join().unwrap()
+}
+
+#[test]
+fn startup_authenticates_before_open_and_reports_only_the_stage_and_code() -> Result<()> {
+    for replaced in [false, true] {
+        let (server, worker) = test_pair()?;
+        let guid = VolumeGuid::parse(GUID)?;
+        let handle = thread::spawn(move || {
+            let resolve = |_| VolumeGuid::parse(if replaced { OTHER_GUID } else { GUID });
+            initialize(&worker, b'Q', &guid, resolve, |mount| -> Result<Mock> {
+                assert!(!replaced);
+                assert_eq!(mount, format!(r"\\?\Volume{{{GUID}}}"));
+                Err(std::io::Error::from_raw_os_error(5))
+                    .with_context(|| format!("private {mount}"))
+            })
+            .is_err()
+        });
+        let error = windows::handshake(
+            &server,
+            b'Q',
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert!(handle.join().unwrap());
+        if replaced {
+            assert!(error.to_string().contains("verify the selected volume"));
+        } else {
+            assert!(error.to_string().contains("open the NTFS volume"));
+            assert!(error.to_string().contains("access denied (Win32 5)"));
+        }
+        assert!(!format!("{error:#}").contains(GUID));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mismatched_startup_request_never_opens_a_volume() -> Result<()> {
+    let (server, worker) = test_pair()?;
+    let guid = VolumeGuid::parse(GUID)?;
+    server.send(&Packet::Hello(b'Z'), &AtomicBool::new(false))?;
+    assert!(
+        initialize(
+            &worker,
+            b'Q',
+            &guid,
+            |_| panic!("wrong letter"),
+            |_| -> Result<Mock> { panic!("unexpected open") }
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_signals_are_withheld_when_the_mapping_changes() -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    for tree in [true, false] {
+        let mut metadata = mock();
+        metadata.read = |_, _, _| Err(TreeChanged.into());
+        metadata.changed = |_, _, _, _| Err(JournalChurn::DirectoryReused.into());
+        let (mut client, worker) = session_with(metadata, replace_after(2, false))?;
+        let error = if tree {
+            client
+                .read(&cancel, &mut |_| panic!("unexpected entry"))
+                .unwrap_err()
+        } else {
+            client.changed(CURSOR, CURSOR, &cancel).unwrap_err()
+        };
+        assert!(!error.is::<TreeChanged>() && !error.is::<JournalUnavailable>());
+        assert!(client.pipe.is_none());
+        assert!(worker.join().unwrap().is_err());
+    }
+    Ok(())
+}
+
 // Model a persistent reassignment or removal at a specific verification point.
 fn replace_after(checks: usize, removed: bool) -> impl Fn(u8) -> Result<VolumeGuid> {
     let remaining = Cell::new(checks);
@@ -30,7 +127,7 @@ fn replacement_during_consent_prevents_the_handshake() -> Result<()> {
         );
         drop(server);
         assert!(handle.join().unwrap().is_err());
-        assert!(result.is_err());
+        assert_eq!(result?, Packet::Failure(Stage::VerifyVolume, 0));
     }
     Ok(())
 }
@@ -81,7 +178,7 @@ fn replacement_during_a_request_withholds_data_and_fallback() -> Result<()> {
             assert!(worker.join().unwrap().is_err());
         }
         let mut metadata = mock();
-        metadata.capture = |_, _| bail!("journal gone");
+        metadata.capture = |_, _| Err(JournalUnavailable.into());
         let (mut client, worker) = session_with(metadata, replace_after(2, removed))?;
         assert!(!client.capture().unwrap_err().is::<JournalUnavailable>());
         assert!(client.pipe.is_none());

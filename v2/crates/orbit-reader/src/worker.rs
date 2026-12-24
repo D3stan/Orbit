@@ -2,8 +2,8 @@
 //! synthetic metadata providers; the library never opens a volume.
 
 use crate::{
-    check_cancel,
-    protocol::{self, MAX_ENTRIES, Packet},
+    JournalChurn, JournalUnavailable, TreeChanged, check_cancel, diagnostic,
+    protocol::{self, MAX_ENTRIES, Packet, Stage},
     windows::{self, IO_TIMEOUT, Pipe, VolumeGuid},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -59,12 +59,59 @@ pub fn run<T>(open: impl FnOnce(&str) -> Result<Metadata<T>>) -> Result<()> {
     let (nonce, pid, drive, guid) = arguments(std::env::args_os().skip(1))?;
     ensure!(orbit_core::elevated()?, "Reader requires elevation");
     let pipe = Pipe::connect(&nonce, pid)?;
+    let metadata = initialize(
+        &pipe,
+        drive.as_bytes()[0],
+        &guid,
+        windows::volume_guid,
+        open,
+    )?;
+    serve(pipe, &drive, guid, metadata, windows::volume_guid)
+}
+
+fn initialize<T>(
+    pipe: &Pipe,
+    letter: u8,
+    guid: &VolumeGuid,
+    resolve: impl FnOnce(u8) -> Result<VolumeGuid>,
+    open: impl FnOnce(&str) -> Result<Metadata<T>>,
+) -> Result<Metadata<T>> {
+    // Wait for the desktop to authenticate the connected process. Otherwise an
+    // early volume-open failure could close the pipe before the server accepts.
+    let cancel = AtomicBool::new(false);
+    ensure!(
+        pipe.receive(&cancel, Instant::now() + IO_TIMEOUT)? == Packet::Hello(letter),
+        "Invalid NTFS reader handshake"
+    );
     // Resolve the drive in the elevated context. Open by its verified GUID
     // exactly once, so even a transient reassignment cannot redirect a read.
-    let local = windows::volume_guid(drive.as_bytes()[0])?;
-    ensure!(local == guid, "The selected volume changed");
-    let metadata = open(&format!(r"\\?\Volume{{{}}}", local.as_str()))?;
-    serve(pipe, &drive, guid, metadata, windows::volume_guid)
+    verify_volume(pipe, &cancel, guid, resolve(letter))?;
+    open(&format!(r"\\?\Volume{{{}}}", guid.as_str())).inspect_err(|error| {
+        let _ = pipe.send(
+            &Packet::Failure(Stage::OpenVolume, diagnostic::code(error)),
+            &cancel,
+        );
+    })
+}
+
+fn verify_volume(
+    pipe: &Pipe,
+    cancel: &AtomicBool,
+    expected: &VolumeGuid,
+    actual: Result<VolumeGuid>,
+) -> Result<()> {
+    actual
+        .and_then(|guid| {
+            ensure!(&guid == expected, "The selected volume changed");
+            Ok(())
+        })
+        .inspect_err(|error| {
+            // Only a terminal status may be released when the mapping is lost.
+            let _ = pipe.send(
+                &Packet::Failure(Stage::VerifyVolume, diagnostic::code(error)),
+                cancel,
+            );
+        })
 }
 
 fn serve<T>(
@@ -75,11 +122,8 @@ fn serve<T>(
     resolve: impl Fn(u8) -> Result<VolumeGuid>,
 ) -> Result<()> {
     let letter = drive.as_bytes()[0];
-    let verify = || -> Result<()> {
-        ensure!(resolve(letter)? == guid, "The selected volume changed");
-        Ok(())
-    };
     let cancel = AtomicBool::new(false);
+    let verify = || verify_volume(&pipe, &cancel, &guid, resolve(letter));
     let deadline = Mutex::new(Instant::now() + IO_TIMEOUT);
     std::thread::scope(|scope| {
         let (done, stop) = mpsc::channel::<()>();
@@ -125,6 +169,27 @@ fn serve<T>(
     })
 }
 
+fn journal_failure(
+    stage: Stage,
+    error: anyhow::Error,
+    send: &mut dyn FnMut(Packet) -> Result<()>,
+) -> Result<()> {
+    let code = diagnostic::code(&error);
+    if stage == Stage::Changed {
+        if let Some(reason) = error.downcast_ref::<JournalChurn>() {
+            return send(Packet::JournalChurn(*reason));
+        }
+        if code == windows_sys::Win32::Foundation::ERROR_JOURNAL_ENTRY_DELETED {
+            return send(Packet::JournalChurn(JournalChurn::Trimmed));
+        }
+    }
+    if diagnostic::journal_code(code) && (code != 0 || error.is::<JournalUnavailable>()) {
+        return send(Packet::JournalUnavailable(code));
+    }
+    send(Packet::Failure(stage, code))?;
+    Err(error)
+}
+
 fn dispatch<T>(
     metadata: &mut Metadata<T>,
     serial: &mut Option<u64>,
@@ -135,43 +200,52 @@ fn dispatch<T>(
     let device = &mut metadata.session;
     match command {
         Packet::Capture => {
-            let Ok(cursor) = (metadata.capture)(device, cancel) else {
-                return send(Packet::JournalUnavailable);
+            let cursor = match (metadata.capture)(device, cancel) {
+                Ok(cursor) => cursor,
+                Err(error) => return journal_failure(Stage::Capture, error, send),
             };
             // A journal reset can be recovered on the same volume; a serial
             // change must never be mistaken for permission to rebuild.
-            ensure!(
-                *serial.get_or_insert(cursor.serial) == cursor.serial,
-                "The NTFS volume serial changed"
-            );
-            send(if cursor.next_usn >= 0 {
-                Packet::Checkpoint(cursor)
-            } else {
-                Packet::JournalUnavailable
-            })
+            if *serial.get_or_insert(cursor.serial) != cursor.serial {
+                send(Packet::Failure(Stage::VerifyVolume, 0))?;
+                bail!("The NTFS volume serial changed")
+            }
+            if cursor.next_usn < 0 {
+                send(Packet::Failure(Stage::Capture, 0))?;
+                bail!("Invalid NTFS journal checkpoint")
+            }
+            send(Packet::Checkpoint(cursor))
         }
         Packet::Changed(from, to) => {
             if !protocol::valid_interval(from, to) {
-                return send(Packet::JournalUnavailable);
+                return send(Packet::JournalUnavailable(0));
             }
-            ensure!(
-                serial.is_none_or(|known| known == from.serial),
-                "Unexpected NTFS volume serial"
-            );
-            send(match (metadata.changed)(device, from, to, cancel) {
+            if serial.is_some_and(|known| known != from.serial) {
+                send(Packet::Failure(Stage::VerifyVolume, 0))?;
+                bail!("Unexpected NTFS volume serial")
+            }
+            match (metadata.changed)(device, from, to, cancel) {
                 Ok(ids) if protocol::check_ids(&ids).is_ok() => {
                     // The NTFS provider verified both cursors against the device.
                     *serial = Some(from.serial);
-                    Packet::Ids(ids)
+                    send(Packet::Ids(ids))
                 }
-                _ => Packet::JournalUnavailable,
-            })
+                Ok(ids) if ids.len() > protocol::MAX_IDS => {
+                    send(Packet::JournalChurn(JournalChurn::TooManyChanges))
+                }
+                Ok(_) => {
+                    send(Packet::Failure(Stage::Changed, 0))?;
+                    bail!("Invalid NTFS journal record numbers")
+                }
+                Err(error) => journal_failure(Stage::Changed, error, send),
+            }
         }
         Packet::Read | Packet::ReadMany(_) => {
             let mut entries = Vec::with_capacity(MAX_ENTRIES);
             let mut write_failed = false;
             let mut emit = |entry| {
                 check_cancel(cancel)?;
+                ensure!(!write_failed, "The NTFS metadata stream was interrupted");
                 entries.push(entry);
                 if entries.len() == MAX_ENTRIES {
                     if let Err(error) = send(Packet::Entries(std::mem::take(&mut entries))) {
@@ -182,22 +256,29 @@ fn dispatch<T>(
                 }
                 Ok(())
             };
-            let result = if let Packet::ReadMany(ids) = command {
-                (metadata.read_many)(device, &ids, cancel).and_then(|records| {
+            let (stage, result) = if let Packet::ReadMany(ids) = command {
+                let result = (metadata.read_many)(device, &ids, cancel).and_then(|records| {
                     ensure!(records.len() <= ids.len(), "Unexpected NTFS record count");
                     records.into_iter().try_for_each(&mut emit)
-                })
+                });
+                (Stage::ReadMany, result)
             } else {
-                (metadata.read)(device, cancel, &mut emit)
+                (Stage::Read, (metadata.read)(device, cancel, &mut emit))
             };
             if let Err(error) = result {
                 // A failed write can leave a partial frame; never append to it.
                 // Do not forward arbitrary error text, system data or content.
                 if !write_failed && !cancel.load(Ordering::Acquire) {
-                    let _ = send(Packet::Failure);
+                    if error.is::<TreeChanged>() {
+                        // A complete terminal frame replaces End; discard any
+                        // unsent entries. The coordinator owns the retry budget.
+                        return send(Packet::TreeChanged);
+                    }
+                    let _ = send(Packet::Failure(stage, diagnostic::code(&error)));
                 }
                 return Err(error);
             }
+            ensure!(!write_failed, "The NTFS metadata stream was interrupted");
             if !entries.is_empty() {
                 send(Packet::Entries(entries))?;
             }
