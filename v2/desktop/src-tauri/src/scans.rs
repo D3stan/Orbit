@@ -186,7 +186,7 @@ pub async fn scan<R: tauri::Runtime>(
             )?;
             first = false;
             let _ = app.emit("scan-updated", &result);
-            if !watch || !result.journal || guard.cancelled() {
+            if !watch || !result.journal || result.estimated || guard.cancelled() {
                 return Ok(result);
             }
             progress("Monitoring changes every minute", 0);

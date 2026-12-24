@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
 export type Item = {id:string; parentId:string; name:string; path:string; isDirectory:boolean; bytes:number; allocated:number; modifiedUtc:number; files:number; reparse:boolean};
-export type Summary = {volume:string; scanned:number; skipped:number; journal:boolean; bytes:number; allocated:number; files:number};
+export type Summary = {volume:string; scanned:number; skipped:number; journal:boolean; estimated:boolean; bytes:number; allocated:number; files:number};
 export type Drive = {volume:string; name:string; total:number; free:number; ntfs:boolean};
 export type Location = {name:string; path:string};
 export type Change = {path:string; previous:number; current:number; delta:number};

@@ -1,5 +1,5 @@
 // Playwright serializes this function into the page. Keep all fixtures inside it.
-export function installBridge({ indexed, now, readerError = null, journal = true, mcpAvailable = true, indexDir = null, scanError = null }) {
+export function installBridge({ indexed, now, readerError = null, journal = true, estimated = false, mcpAvailable = true, indexDir = null, scanError = null }) {
   const volume = 'O:';
   const scanned = now / 1000 - 3600;
   const GiB = 1024 ** 3;
@@ -52,7 +52,7 @@ export function installBridge({ indexed, now, readerError = null, journal = true
     Templates: { 'Slides.pptx': 95, 'Layout.psd': 470 },
     'Inventory.csv': 2.25,
   });
-  const summary = { volume, scanned, skipped: 0, journal,
+  const summary = { volume, scanned, skipped: 0, journal, estimated,
     bytes: root.bytes, allocated: root.allocated, files: root.files };
   const locations = {
     readerError,

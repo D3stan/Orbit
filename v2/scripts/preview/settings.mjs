@@ -166,4 +166,16 @@ export async function checkSettings(context, origin, now, compact) {
   await scenario({ indexed: false, journal: false, scanError }, checkGuideAndStandard);
   await scenario({ indexed: true, indexDir }, checkFast);
   await scenario({ indexed: true, mcpAvailable: false }, checkMissingExecutable);
+  await scenario({ indexed: true, estimated: true }, async page => {
+    await page.getByText(/Local estimate\. The journal/).waitFor();
+    await page.getByRole('option', { name: /^Studio Projects/ }).waitFor();
+    assert.ok(await button(page, 'Compare daily scans').isDisabled());
+    const dialog = await openWizard(page);
+    assert.ok(await share(dialog).isDisabled());
+    await checkConfiguration(dialog, []);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('F5');
+    await page.getByRole('dialog', { name: 'Fast NTFS scan of O:' }).waitFor();
+    await page.keyboard.press('Escape');
+  });
 }

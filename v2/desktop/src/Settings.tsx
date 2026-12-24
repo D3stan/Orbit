@@ -143,7 +143,7 @@ function McpWizard({ scans }: { scans: Summary[] }) {
   const [preview, setPreview] = useState(false);
   const [client, setClient] = useState<Client>('OpenCode v2');
   const heading = useRef<HTMLHeadingElement>(null);
-  const selected = scans.filter(scan => roots.includes(scan.volume));
+  const selected = scans.filter(scan => !scan.estimated && roots.includes(scan.volume));
   const fast = selected.some(scan => scan.journal);
 
   useEffect(() => {
@@ -195,11 +195,11 @@ function McpWizard({ scans }: { scans: Summary[] }) {
     </div> : !setup && <p role="status">Checking for orbit-mcp.exe…</p>}
     {scans.length ? <div className="settings-card scan-picker" role="group" aria-label="Indexed scans">
       {scans.map((scan, index) => <label key={scan.volume} className="settings-check">
-        <input type="checkbox" aria-label={`Share ${scan.volume}`} checked={roots.includes(scan.volume)}
+          <input type="checkbox" aria-label={`Share ${scan.volume}`} disabled={scan.estimated} checked={roots.includes(scan.volume)}
           aria-describedby={`scan-kind-${index}`} onChange={e => toggle(scan.volume, e.target.checked)} />
         {isDrive(scan.volume) ? <HardDrive size={17} /> : <Folder size={17} />}
         <span><strong>{scan.volume}</strong><span>{date(scan.scanned)}</span></span>
-        <small id={`scan-kind-${index}`} className={scan.journal ? 'amber' : 'muted'}>{scan.journal ? 'Fast' : 'Standard'}</small>
+        <small id={`scan-kind-${index}`} className={scan.journal ? 'amber' : 'muted'}>{scan.estimated ? 'Estimate · local only' : scan.journal ? 'Fast' : 'Standard'}</small>
       </label>)}
     </div> : <div className="settings-card no-scans"><strong>No indexed scans yet</strong>
       <p>Close Settings and scan a drive or folder first. You can also test the connection with no scans shared.</p></div>}
@@ -242,7 +242,7 @@ export default function Settings({ guide, display, scans, onClose }: Props) {
       <section className="settings-content" key={section}>
         {section === 'guide' && <Guide onClose={onClose} onSetup={() => setSection('mcp')} />}
         {section === 'display' && <DisplayOptions display={display} />}
-        {section === 'mcp' && <McpWizard key={JSON.stringify(scans.map(s => [s.volume, s.journal]).sort())} scans={scans} />}
+        {section === 'mcp' && <McpWizard key={JSON.stringify(scans.map(s => [s.volume, s.journal, s.estimated]).sort())} scans={scans} />}
       </section>
     </div>
   </Dialog>;

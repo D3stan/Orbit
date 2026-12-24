@@ -207,7 +207,7 @@ export default function App() {
         {active ? <button title={active.watch ? 'Stop monitoring' : 'Stop scan'} disabled={active.stopping} onClick={stop}><Square size={14} fill="currentColor" /></button> :
           <button title="Refresh scan (F5)" disabled={!volume || picking} onClick={rescan}><RefreshCw /></button>}
         <button className="scan-menu" title="Scan options" disabled={!volume || busy} onClick={() => setModal('options')}><ChevronDown /></button>
-        <button title="Compare daily scans" aria-label="Compare daily scans" disabled={!summary} onClick={() => setModal('compare')}><Columns2 /></button>
+        <button title="Compare daily scans" aria-label="Compare daily scans" disabled={!summary || summary.estimated} onClick={() => setModal('compare')}><Columns2 /></button>
       </div>
       <div className="tool-group modes">
         <button title="Sunburst" aria-label="Sunburst" disabled={!summary} aria-pressed={mode === 'sunburst'} onClick={() => setMode('sunburst')}><ChartPie /></button>
@@ -229,7 +229,7 @@ export default function App() {
           </button>}
         </div>
         {summary ? <>
-          <div className="updated"><span>{summary.journal && 'NTFS journal  ·  '}Last updated</span>{date(summary.scanned)}</div>
+          <div className="updated"><span>{summary.estimated ? 'Fast estimate' : summary.journal ? 'NTFS journal  ·  Last updated' : 'Last updated'}</span>{date(summary.scanned)}</div>
           <nav className="breadcrumbs" ref={crumbs} aria-label="Folder path">
             {folder?.ancestors.map((item, i) => <span key={item.id}>
               {i > 0 && <ChevronRight size={12} />}
@@ -251,6 +251,9 @@ export default function App() {
         <span className="truncate" title={active.volume}>{active.volume}  ·  {scanText}</span>
         <button disabled={active.stopping} onClick={stop}>{active.watch ? 'Stop monitoring' : 'Stop scan'}</button>
       </div>}
+      {summary?.estimated && !localScan && <div className="status message" role="status"><CircleAlert size={15} /><span>
+        Local estimate. The journal couldn’t confirm changes during this scan. Some sizes and paths may be out of date. Monitoring, history and MCP are off for this scan. Press F5 for a full refresh.
+      </span></div>}
       {notice && <div className="status message" role="alert"><CircleAlert size={15} /><span>{notice}</span>
         <button title="Dismiss" onClick={() => setNotice('')}><X size={15} /></button></div>}
       {error ? <div className="center-message"><CircleAlert /><p>{error}</p><button className="action" onClick={retry}>Retry</button>
