@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  Activity, ArrowUp, BookOpen, ChartPie, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Columns2,
+  Activity, ArrowUp, BookOpen, ChartPie, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardCheck, Columns2,
   FolderOpen, FolderPlus, LayoutDashboard, LoaderCircle, PanelLeft, PanelRight, RefreshCw,
-  Settings as Gear, ShieldAlert, Square, X,
+  Settings as Gear, Square, X,
 } from 'lucide-react';
 import { api, type Item } from './api';
 import DiskMap from './DiskMap';
@@ -10,6 +10,7 @@ import Compare from './Compare';
 import Contents from './Contents';
 import Inspector, { ScanButtons, ScanInfo, ScanPanel } from './Inspector';
 import Overview from './Overview';
+import RescanRequest, { FastAccess } from './RescanRequest';
 import Settings, { useDisplay } from './Settings';
 import Sidebar, { Review, type Saved } from './Sidebar';
 import { absolute, bytes, date, Dialog, isDrive, message, number, ROOT, title } from './presentation';
@@ -45,12 +46,7 @@ function ConfirmScan({ request, switching, onClose, onStart }: {
 }) {
   const { fast, watch, volume } = request;
   return <Dialog title={watch ? `Scan and monitor ${volume}` : fast ? `Fast NTFS scan of ${volume}` : `Standard rescan of ${volume}`} onClose={onClose}>
-    {fast && <>
-      <h3 className="permission"><ShieldAlert size={18} />Administrator access required</h3>
-      <p>This unsigned preview uses a separate reader to index names, paths, dates and sizes on {volume}, including protected folders. Approve orbit-reader.exe only if you trust the package.</p>
-      <p>The index stays on this PC. MCP access requires sharing this drive and separately allowing elevated indexes.</p>
-      <p>{watch ? 'The elevated reader will check for changes every minute until you stop monitoring or close Orbit.' : 'The elevated reader will close when the scan finishes.'}</p>
-    </>}
+    {fast && <FastAccess volume={volume} watch={watch} />}
     {switching && <p className="switch-warning">Switching scan methods resets the drive’s comparison history{fast ? '.' : ' and journal checkpoint. Protected folders may be skipped.'}</p>}
     <footer><button className="action" onClick={onClose}>Cancel</button>
       <button className="action primary" onClick={onStart}>{fast ? 'Continue to approval' : 'Start standard scan'}</button>
@@ -76,7 +72,7 @@ export default function App() {
   const display = useDisplay();
   const { mode, setMode, layout, update } = display;
   const [review, setReview] = useState<Saved[]>([]);
-  const [modal, setModal] = useState<'review' | 'compare' | 'options' | 'settings' | 'guide' | ScanRequest>();
+  const [modal, setModal] = useState<'review' | 'rescan' | 'compare' | 'options' | 'settings' | 'guide' | ScanRequest>();
   const [picking, setPicking] = useState(false);
   const narrow = useNarrow(880);
   const compact = useNarrow(690);
@@ -207,6 +203,8 @@ export default function App() {
         {active ? <button title={active.watch ? 'Stop monitoring' : 'Stop scan'} disabled={active.stopping} onClick={stop}><Square size={14} fill="currentColor" /></button> :
           <button title="Refresh scan (F5)" disabled={!volume || picking} onClick={rescan}><RefreshCw /></button>}
         <button className="scan-menu" title="Scan options" disabled={!volume || busy} onClick={() => setModal('options')}><ChevronDown /></button>
+        <button title="Review rescan request" aria-label="Review rescan request" aria-haspopup="dialog"
+          disabled={loading || busy} onClick={() => setModal('rescan')}><ClipboardCheck /></button>
         <button title="Compare daily scans" aria-label="Compare daily scans" disabled={!summary || summary.estimated} onClick={() => setModal('compare')}><Columns2 /></button>
       </div>
       <div className="tool-group modes">
@@ -274,6 +272,11 @@ export default function App() {
     {(modal === 'settings' || modal === 'guide') && <Settings guide={modal === 'guide'} display={display} scans={catalog.scans} onClose={close} />}
     {modal === 'compare' && <Compare volume={volume} onClose={close} />}
     {modal === 'review' && <Review entries={review} onClose={close} onOpen={inspect} onRemove={remove} />}
+    {modal === 'rescan' && <RescanRequest busy={loading || busy} onClose={close} onStart={request => {
+      close();
+      if (volume !== request.volume) choose(request.volume);
+      void start(request);
+    }} />}
     {modal === 'options' && <Dialog title={`Scan ${label}`} onClose={close}>
       <ScanInfo {...options} /><div className="scan-choices"><ScanButtons {...options} /></div>
     </Dialog>}

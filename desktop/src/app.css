@@ -351,6 +351,31 @@ svg.lucide { flex: none; vertical-align: middle; }
 .orbit-dialog > .switch-warning { color: var(--amber); }
 .orbit-dialog footer { margin-top: 22px; display: flex; justify-content: flex-end; gap: 8px; }
 .scan-choices { padding: 16px 0 0; }
+.rescan-json {
+  display: block;
+  width: 100%;
+  user-select: text;
+  padding: 10px;
+  resize: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 12px/1.5 Consolas, monospace;
+}
+.rescan-json:focus { outline: 1px solid var(--blue); }
+.rescan-details {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 20px;
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--surface);
+}
+.rescan-details dt { color: var(--muted); }
+.rescan-details dd { user-select: text; }
+.rescan-details dd:first-of-type { max-height: 20vh; overflow: auto; white-space: pre-wrap; font-weight: 600; }
+.rescan-details ~ footer { justify-content: space-between; flex-wrap: wrap; }
 .orbit-dialog:has(.review-list) { width: min(640px, 94vw); }
 .review-list { overflow: auto; max-height: 56vh; }
 .review-list > div { display: flex; align-items: center; gap: 8px; padding: 2px 0; border-top: 1px solid var(--line); }
@@ -409,13 +434,13 @@ svg.lucide { flex: none; vertical-align: middle; }
   .toolbar { gap: 5px; padding-inline: 8px; }
   .tool-group button { width: 30px; }
 }
-@media (max-width: 440px) {
+@media (max-width: 450px) {
   .tool-group button { width: 25px; }
   .toolbar { gap: 3px; padding-inline: 4px; }
   .toolbar > .icon-button { width: 28px; }
 }
-@media (max-width: 365px) {
-  .toolbar > .icon-button, .toolbar .tool-group button { width: 23px; }
+@media (max-width: 370px) {
+  .toolbar > .icon-button, .toolbar .tool-group button { width: 22px; }
   .toolbar .tool-group .scan-menu { width: 16px; }
   .toolbar { gap: 2px; padding-inline: 2px; }
 }
