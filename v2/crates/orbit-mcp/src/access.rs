@@ -119,6 +119,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacement_between_authorization_and_query_is_visible_only_on_the_next_read() -> Result<()>
+    {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = dir.path().join("index.sqlite");
+        let writer = Connection::open(&path)?;
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE meta(root TEXT, scanned INTEGER, skipped INTEGER, journal TEXT);
+             INSERT INTO meta VALUES('Z:',1,0,NULL);
+             CREATE TABLE nodes(id INTEGER PRIMARY KEY, bytes INTEGER, disk INTEGER, files INTEGER);
+             INSERT INTO nodes VALUES(5,100,4096,1);",
+        )?;
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let shares = Shares::parse(["--share", "Z:"].into_iter().map(Into::into))?.unwrap();
+        let summary = shares.read_snapshot(&reader, "Z:", |db| {
+            // Commit on another connection after the grant check, before catalog's BEGIN.
+            writer.execute_batch(
+                "BEGIN;
+                 UPDATE meta SET journal='123';
+                 UPDATE nodes SET bytes=999;
+                 COMMIT;",
+            )?;
+            catalog::summary(db)
+        })?;
+        assert_eq!(summary.bytes, 100);
+        assert!(!summary.journal);
+        assert!(
+            shares
+                .read_snapshot(&reader, "Z:", |_| -> Result<()> {
+                    panic!("elevated index should be rejected before running the query")
+                })
+                .is_err()
+        );
+        let current = catalog::summary(&reader)?;
+        assert!(current.journal);
+        assert_eq!(current.bytes, 999);
+        Ok(())
+    }
+
+    #[test]
     fn exact_roots_only() {
         let args = ["--share", "z:/", "--share", r"c:\Work\"];
         let shares = Shares::parse(args.into_iter().map(Into::into))
