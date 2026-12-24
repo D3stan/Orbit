@@ -48,6 +48,15 @@ fn check_entry(entry: &Entry) -> Result<()> {
         entry.name.len() <= 3 * 255 && entry.name.encode_utf16().count() <= 255,
         "Oversized NTFS name"
     );
+    // An MFT name is a single path component, including in the presence of
+    // damaged on-disk metadata. Only the volume root can be named ".".
+    ensure!(
+        !entry.name.is_empty()
+            && !entry.name.contains(['\0', '/', '\\', ':'])
+            && entry.name != ".."
+            && (entry.name != "." || entry.id == orbit_core::ROOT),
+        "Invalid NTFS name"
+    );
     Ok(())
 }
 
@@ -344,6 +353,30 @@ mod tests {
                 assert!(receive(&frame[..end]).is_err());
             }
         }
+    }
+
+    #[test]
+    fn only_single_components_cross_the_pipe() {
+        for name in ["", ".", "..", "a/b", r"a\b", "a\0b", "a:b"] {
+            let entry = Entry {
+                name: name.into(),
+                ..sample()
+            };
+            assert!(Packet::Entries(vec![entry]).encode().is_err());
+        }
+        let root = Entry {
+            name: ".".into(),
+            id: orbit_core::ROOT,
+            parent_id: 0,
+            is_directory: true,
+            ..sample()
+        };
+        let frame = Packet::Entries(vec![root]).encode().unwrap();
+        assert!(receive(&frame).is_ok());
+        let mut frame = Packet::Entries(vec![sample()]).encode().unwrap();
+        let first = frame.len() - sample().name.len();
+        frame[first..].fill(b'\\');
+        assert!(receive(&frame).is_err());
     }
 
     #[test]

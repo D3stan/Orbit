@@ -204,6 +204,8 @@ fn incomplete_and_unexpected_responses_never_delete_records() -> Result<()> {
         (vec![42, 43], vec![], true),
         (vec![42], vec![record(99, 1)], false),
         (vec![42], vec![record(42, 1), record(42, 2)], false),
+        (vec![42, 42], vec![], false),
+        (vec![43, 42], vec![], false),
         (vec![ROOT], vec![], false),
     ] {
         let mut r = Mock {

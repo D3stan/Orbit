@@ -158,6 +158,10 @@ fn delta(
     );
     let ids = reader.changed(from, to, cancel).map_err(journal_error)?;
     ensure!(ids.len() <= MAX_CHANGES, Rebuild);
+    ensure!(
+        ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "Reader returned unordered or duplicate journal slots"
+    );
     check(cancel)?;
     let entries = if ids.is_empty() {
         vec![]
