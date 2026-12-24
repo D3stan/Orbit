@@ -410,7 +410,9 @@ impl Extensions {
             let kind = u32_at(item, 0)?;
             let part = FileRef::read(item, 16)?;
             let first_data = kind == DATA && i64_at(item, 8)? == 0;
-            self.expects_data |= first_data;
+            // Even a continuation implies an unnamed stream. If VCN 0 is
+            // missing, retry the raw record or fail instead of publishing zero.
+            self.expects_data |= kind == DATA;
             // Only the MFT stream itself needs all VCNs. For ordinary files the
             // initial extent contains the authoritative size and allocation.
             let needed = if mft {

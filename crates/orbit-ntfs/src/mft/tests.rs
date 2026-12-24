@@ -466,6 +466,120 @@ fn simple_scan(setup: impl FnOnce(&mut Disk)) -> Result<Vec<Entry>> {
 }
 
 #[test]
+fn preallocation_survives_a_full_read_and_targeted_rereads() -> Result<()> {
+    const GIB: i64 = 1 << 30;
+    let attrs = |size: i64, allocated: i64| {
+        let clusters = allocated / 512;
+        let mut pairs = [0x14, 0, 0, 0, 0, 100];
+        put(&mut pairs, 1, (clusters as u32).to_le_bytes());
+        [
+            name("pagefile.sys"),
+            extent(DATA, size, allocated, 0, clusters - 1, &pairs),
+        ]
+    };
+    let mut disk = simple_disk(|disk| {
+        // Only the MFT is backed by bytes in this synthetic 64 GiB volume.
+        disk.clusters = 64 * GIB / 512;
+        disk.set(17, 1, attrs(42 * GIB, 56 * GIB));
+    });
+    let entries = disk.read_ntfs()?;
+    let file = entries.iter().find(|e| e.entry.id == 17).unwrap();
+    assert_eq!(
+        (file.entry.size, file.entry.allocated),
+        (42 * GIB, 56 * GIB)
+    );
+    assert_eq!(disk.requests, [0]);
+    assert_eq!(disk.many_ntfs(&[17])?[0], *file);
+
+    // An intact raw image can lag NTFS. A targeted lookup must take both
+    // fields from the new control record even when the identity is unchanged.
+    disk.set(17, 1, attrs(43 * GIB, 44 * GIB));
+    let current = &disk.many_ntfs(&[17])?[0].entry;
+    assert_eq!((current.size, current.allocated), (43 * GIB, 44 * GIB));
+    Ok(())
+}
+
+#[test]
+fn only_the_first_unnamed_extent_supplies_stream_sizes() -> Result<()> {
+    let mut disk = simple_disk(|disk| {
+        let list = [list_item(DATA, 18, 0), list_item(DATA, 17, 4)].concat();
+        disk.set(
+            17,
+            1,
+            [
+                info(0),
+                resident(ATTRIBUTE_LIST, &list),
+                name("split"),
+                extent(DATA, 0, 0, 4, 15, &[0x11, 12, 110]),
+                named(DATA, &[1; 8], "extra"),
+            ],
+        );
+        disk.set(18, 1, [extent(DATA, 4097, 8192, 0, 3, &[0x11, 4, 100])]);
+        put(disk.edit(18), 32, reference(17));
+    });
+    let entries = disk.read()?;
+    let file = entries.iter().find(|e| e.id == 17).unwrap();
+    assert_eq!((file.size, file.allocated), (4097, 8192));
+    assert_eq!(disk.many(&[17, 18])?, std::slice::from_ref(file));
+    Ok(())
+}
+
+#[test]
+fn a_listed_continuation_requires_a_first_extent_even_on_retry() -> Result<()> {
+    let mut disk = simple_disk(|disk| {
+        disk.set(
+            17,
+            1,
+            [
+                name("split"),
+                resident(ATTRIBUTE_LIST, &list_item(DATA, 18, 4)),
+            ],
+        );
+        disk.set(18, 1, [extent(DATA, 0, 0, 4, 15, &[0x11, 12, 110])]);
+        put(disk.edit(18), 32, reference(17));
+    });
+    let error = disk.many(&[17]).unwrap_err();
+    assert!(format!("{error:#}").contains("Missing listed NTFS data"));
+    assert!(disk.read().is_err());
+
+    // Leave the incomplete raw record intact but repair the NTFS reply.
+    disk.set(
+        17,
+        1,
+        [
+            name("split"),
+            extent(DATA, 4097, 8192, 0, 15, &[0x11, 16, 100]),
+        ],
+    );
+    disk.requests.clear();
+    let entries = disk.read()?;
+    assert_eq!(disk.requests, [0, 17]);
+    let file = entries.iter().find(|e| e.id == 17).unwrap();
+    assert_eq!((file.size, file.allocated), (4097, 8192));
+    Ok(())
+}
+
+#[test]
+fn sparse_and_compressed_allocation_is_bounded_by_physical_volume_size() -> Result<()> {
+    const GIB: i64 = 1 << 30;
+    let mut disk = Disk::new(4096, 1024, 512);
+    disk.clusters = 16 * GIB / 4096;
+    disk.set(5, 3, [name(".")]);
+    for flags in [1, 0x8000] {
+        let data =
+            |physical| special_data(42 * GIB, 42 * GIB, 42 * GIB / 4096 - 1, flags, physical);
+        disk.set(17, 1, [name("file"), data(6 * GIB)]);
+        let file = &disk.many(&[17])?[0];
+        assert_eq!((file.size, file.allocated), (42 * GIB, 6 * GIB));
+        for invalid in [i64::MIN, -4096, 4097, 17 * GIB, i64::MAX] {
+            disk.set(17, 1, [name("file"), data(invalid)]);
+            assert!(disk.many(&[17]).is_err(), "flags {flags:#x}: {invalid}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn identities_preserve_unknowns_and_exclude_the_root_self_link() -> Result<()> {
     for root_sequence in [0, SEQUENCE] {
         let mut disk = simple_disk(|disk| {
