@@ -20,4 +20,4 @@ Screenshots default to `v2/scripts/preview/screenshots/`. To choose a directory,
 npm.cmd --prefix v2/scripts/preview run preview -- "$env:LOCALAPPDATA\Temp\opencode\orbit-shots"
 ```
 
-Expect `overview-large.png`, `overview-compact.png`, `populated-large.png` and `populated-compact.png` at the Tauri window's default (1420 × 900) and minimum (940 × 620) sizes. `treemap.png` and `compare.png` are captured when the corresponding accessible buttons exist. Use the paths printed by the current run; the runner leaves earlier files in place.
+Expect `overview-large.png`, `overview-compact.png`, `populated-large.png` and `populated-compact.png` at the Tauri window's default (1420 × 900) and minimum (940 × 620) sizes, plus `treemap.png` and `compare.png`. The runner then tests map and list navigation, breadcrumbs, search, filters and the review list. Use the paths printed by the current run; the runner leaves earlier files in place.

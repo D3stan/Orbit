@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 import { installBridge } from './bridge.mjs';
+import { checkInteractions } from './interactions.mjs';
 import { serve } from './server.mjs';
 
 const dist = resolve(import.meta.dirname, '../../desktop/dist');
@@ -72,17 +73,14 @@ async function exercise(context, origin, indexed) {
   await capture(page, 'populated-compact');
   await page.setViewportSize(large);
 
-  const treemap = button(/tree\s*map/i);
-  if (await treemap.isVisible()) {
-    await treemap.click();
-    await capture(page, 'treemap');
-  } else console.log('Skipped treemap: no visible Treemap button.');
-  const compare = button(/\b(compare|comparison|growth|changes)\b/i);
-  if (await compare.isVisible()) {
-    await compare.click();
-    await page.getByText('North Coast').filter({ visible: true }).first().waitFor();
-    await capture(page, 'compare');
-  } else console.log('Skipped comparison: no visible Compare button.');
+  await button(/tree\s*map/i).click();
+  await capture(page, 'treemap');
+  await button(/\bcompare daily scans\b/i).click();
+  await page.getByRole('dialog').getByText('North Coast', { exact: true }).waitFor();
+  await capture(page, 'compare');
+  await page.keyboard.press('Escape');
+  await button(/^Sunburst$/i).click();
+  await checkInteractions(page);
 }
 
 async function run() {
