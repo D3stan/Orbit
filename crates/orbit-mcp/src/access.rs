@@ -4,15 +4,20 @@ use orbit_index::{catalog, storage};
 use rusqlite::Connection;
 use std::{collections::BTreeSet, ffi::OsString};
 
-pub const USAGE: &str = r"Usage: orbit-mcp [--share <drive-or-absolute-folder> ... | --share-all] [--include-elevated]
+mod exclusions;
+
+pub const USAGE: &str = r"Usage: orbit-mcp [--share <drive-or-absolute-folder> ... | --share-all] [--exclude <absolute-path> ...] [--include-elevated]
 No indexes are shared by default. Repeat --share for exact indexed roots (e.g. C: or C:\Work).
 Use --share-all only with trusted clients: it covers all current and future roots.
+Repeat --exclude to hide indexed paths and descendants, including separately indexed roots.
+Exclusions are case-insensitive and apply to paths. Growth is unavailable on filtered roots.
 Journal-backed indexes require --include-elevated in addition to --share or --share-all.
 They can reveal metadata outside your usual access rights.";
 
 #[derive(Default)]
 pub struct Shares {
     roots: BTreeSet<String>,
+    excluded: BTreeSet<String>,
     all: bool,
     include_elevated: bool,
 }
@@ -40,6 +45,16 @@ impl Shares {
                     shares.include_elevated = true;
                 }
                 Some("--share-all") if !shares.all && shares.roots.is_empty() => shares.all = true,
+                Some("--exclude") => {
+                    let Some(path) = args.next().and_then(|v| root(v.to_str()?)) else {
+                        bail!(USAGE);
+                    };
+                    ensure!(
+                        path.len() > 2 && !path.split('\\').any(|p| p.ends_with([' ', '.'])),
+                        USAGE
+                    );
+                    shares.excluded.insert(exclusions::key(&path));
+                }
                 Some("--share") if !shares.all => {
                     let Some(volume) = args.next().and_then(|v| root(v.to_str()?)) else {
                         bail!(USAGE);
@@ -53,15 +68,42 @@ impl Shares {
             !shares.include_elevated || shares.all || !shares.roots.is_empty(),
             USAGE
         );
+        ensure!(
+            shares.all
+                || shares
+                    .excluded
+                    .iter()
+                    .all(|path| shares.roots.iter().any(|volume| {
+                        let parent = exclusions::key(volume);
+                        path != &parent && within(&parent, path)
+                    })),
+            USAGE
+        );
         Ok(Some(shares))
     }
 
     fn allows(&self, volume: &str) -> bool {
+        if !self.visible(volume) {
+            return false;
+        }
         if self.all {
             root(volume).as_deref() == Some(volume)
         } else {
             self.roots.contains(volume)
         }
+    }
+
+    pub fn visible(&self, path: &str) -> bool {
+        if self.excluded.is_empty() {
+            return true;
+        }
+        let path = exclusions::key(path);
+        !self.excluded.iter().any(|cut| within(cut, &path))
+    }
+
+    pub fn filtered(&self, volume: &str) -> bool {
+        let volume = exclusions::key(volume);
+        self.excluded.iter().any(|cut| within(&volume, cut))
     }
 
     pub fn volumes(&self) -> Result<Vec<Summary>> {
@@ -100,6 +142,9 @@ impl Shares {
         )?;
         let mut rows = check.query((volume, self.include_elevated))?;
         ensure!(rows.next()?.is_some(), "Index not shared");
+        if self.filtered(volume) {
+            exclusions::install(db, volume, &self.excluded)?;
+        }
         let result = query(db);
         drop(rows);
         result
@@ -211,6 +256,11 @@ mod tests {
             vec!["--share-all", "--share", "C:"],
             vec!["--share-all", "--share-all"],
             vec!["--include-elevated"],
+            vec!["--exclude", r"C:\Folder"],
+            vec!["--share", "C:", "--exclude", "C:"],
+            vec!["--share", "C:", "--exclude", r"C:\Secret. "],
+            vec!["--share", "C:", "--exclude", r"D:\Other"],
+            vec!["--share-all", "--exclude", r"C:\Folder\..\Other"],
             vec!["--share-all", "--include-elevated", "--include-elevated"],
             vec!["--all"],
         ] {

@@ -246,6 +246,11 @@ impl Tool {
             serde_json::from_value(Value::Object(std::mem::take(args))).map_err(|_| Unavailable)?;
         if let Some(days) = days {
             if self.name == "orbit_growth" {
+                // Historical paths and ancestor rollups predate the current
+                // tree. They cannot be redacted using today's folder IDs.
+                if shares.filtered(&volume) {
+                    return Err(Unavailable);
+                }
                 let history = shares
                     .read(&volume, |db| catalog::growth(db, days, search.limit))
                     .map_err(|_| Unavailable)?;
