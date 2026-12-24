@@ -4,6 +4,7 @@ import {
   LockKeyhole, Monitor, Plug, ShieldAlert,
 } from 'lucide-react';
 import { api, type MapMode, type McpSetup, type Summary } from './api';
+import { clients, configuration, parseExclusions, type Client } from './mcpConfig';
 import { date, Dialog, isDrive, message } from './presentation';
 import './Settings.css';
 
@@ -97,44 +98,36 @@ function Guide({ onClose, onSetup }: { onClose: () => void; onSetup: () => void 
   </>;
 }
 
-type Client = 'OpenCode' | 'Generic MCP';
-
-function configuration(client: Client, setup: McpSetup, selected: Summary[], consent: boolean) {
-  const args = selected.flatMap(scan => ['--share', scan.volume]);
-  if (selected.some(scan => scan.journal)) {
-    if (!consent) return '';
-    args.push('--include-elevated');
-  }
-  const env = setup.indexDir ? { ORBIT_STORE_DIR: setup.indexDir } : undefined;
-  const config = client === 'OpenCode'
-    ? { $schema: 'https://opencode.ai/config.json', mcp: { servers: { orbit: { type: 'local', protocol: 'legacy', command: [setup.executable, ...args], environment: env } } } }
-    : { mcpServers: { orbit: { command: setup.executable, args, env } } };
-  return JSON.stringify(config, null, 2);
-}
-
-function ConfigPreview({ json }: { json: string }) {
+function ConfigPreview({ output, command }: { output: string; command: boolean }) {
   const text = useRef<HTMLTextAreaElement>(null);
   const [feedback, setFeedback] = useState('');
   async function copy() {
     try {
-      await navigator.clipboard.writeText(json);
+      await navigator.clipboard.writeText(output);
       setFeedback('Copied to clipboard.');
     } catch {
       text.current?.focus();
       text.current?.select();
-      setFeedback('Clipboard unavailable. Press Ctrl+C to copy the selected JSON.');
+      setFeedback('Clipboard unavailable. Press Ctrl+C to copy the selected text.');
     }
   }
   return <div className="config-preview">
-    <textarea aria-label="MCP configuration" spellCheck={false} readOnly ref={text} value={json} />
+    <textarea aria-label={command ? 'PowerShell command' : 'MCP configuration'} spellCheck={false} readOnly ref={text} value={output} />
     <div className="settings-actions">
-      <button className="action primary" onClick={copy}><Copy size={15} />Copy configuration</button>
+      <button className="action primary" onClick={copy}><Copy size={15} />{command ? 'Copy command' : 'Copy configuration'}</button>
       <p role="status">{feedback}</p>
     </div>
   </div>;
 }
 
 function McpWizard({ scans }: { scans: Summary[] }) {
+  // A live change to the available scans resets the scope, but keep exclusions for review.
+  const [excluded, setExcluded] = useState('');
+  const scope = JSON.stringify(scans.map(s => [s.volume, s.journal, s.estimated]).sort());
+  return <ShareSetup key={scope} scans={scans} excluded={excluded} setExcluded={setExcluded} />;
+}
+
+function ShareSetup({ scans, excluded, setExcluded }: { scans: Summary[]; excluded: string; setExcluded: (value: string) => void }) {
   const [setup, setSetup] = useState<McpSetup>();
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -145,6 +138,8 @@ function McpWizard({ scans }: { scans: Summary[] }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const selected = scans.filter(scan => !scan.estimated && roots.includes(scan.volume));
   const fast = selected.some(scan => scan.journal);
+  const exclusions = parseExclusions(excluded, selected);
+  const ready = setup?.available && exclusions.paths && (!fast || consent);
 
   useEffect(() => {
     let stale = false;
@@ -164,23 +159,27 @@ function McpWizard({ scans }: { scans: Summary[] }) {
     setConsent(false);
   }
 
-  if (preview && setup?.available && (!fast || consent)) {
-    const json = configuration(client, setup, selected, consent);
+  if (preview && ready) {
+    const command = client === 'Claude Code';
+    const output = configuration(client, setup, selected, exclusions.paths, consent);
     return <>
       <h3 ref={heading} tabIndex={-1}>2. Configure your client</h3>
       <div className="client-choices" role="group" aria-label="MCP client">
-        {(['OpenCode', 'Generic MCP'] as const).map(name => <button key={name} aria-pressed={name === client}
+        {clients.map(name => <button key={name} aria-pressed={name === client}
           onClick={() => setClient(name)}>{name}</button>)}
       </div>
       <div>
-        <p>Merge <code>orbit</code> into {client === 'OpenCode' ? <><code>mcp.servers</code> in <code>opencode.json</code></> : <><code>mcpServers</code> in your client’s JSON settings</>}. Keep your other servers. If starting with an empty file, paste the full JSON.</p>
+        {command ? <p>Review this command, then run it in PowerShell from your project folder. Claude Code adds Orbit for you in that project only.</p> :
+          <p>Merge <code>orbit</code> into {client === 'OpenCode' ? <><code>mcp.servers</code> in <code>opencode.json</code></> : <><code>mcpServers</code> in your client’s JSON settings</>}. Keep your other servers. If starting with an empty file, paste the full JSON.</p>}
         {fast && <p className="fast-warning">Fast access includes future elevated replacements for every selected location.</p>}
       </div>
-      <ConfigPreview key={json} json={json} />
+      <ConfigPreview key={output} output={output} command={command} />
       <div>
-        <strong>Save the configuration and ask your agent</strong>
+        <strong>{command ? 'After setup, ask Claude Code' : 'Save the configuration and ask your agent'}</strong>
         <p className="agent-prompt">Use Orbit’s orbit_volumes tool to list the scans you can access.</p>
-        <p>{selected.length ? 'Check that only the selected locations appear.' : 'With no locations selected, expect an empty list.'} To revoke access, remove the Orbit entry. {client === 'OpenCode' ? <>OpenCode reloads settings on save. Check the connection with <code>opencode mcp list</code>.</> : 'Reload your client’s configuration after changes.'}</p>
+        <p>{selected.length ? 'Check that only the selected locations appear.' : 'With no locations selected, expect an empty list.'}</p>
+        {command ? <p>Check the connection with <code>claude mcp get orbit</code>. To revoke access, run <code>claude mcp remove orbit</code> in the same folder.</p> :
+          <p>To revoke access, remove the Orbit entry. {client === 'OpenCode' ? <>OpenCode reloads settings on save. Check the connection with <code>opencode mcp list</code>.</> : 'Reload your client’s configuration after changes.'}</p>}
       </div>
       <div className="settings-actions"><button className="action" onClick={() => setPreview(false)}><ChevronLeft size={15} />Back to scans</button></div>
     </>;
@@ -188,7 +187,7 @@ function McpWizard({ scans }: { scans: Summary[] }) {
 
   return <>
     <h3 ref={heading} tabIndex={-1}>1. Choose indexed scans</h3>
-    <div className="mcp-privacy"><LockKeyhole size={16} /><p>Orbit’s read-only MCP server exposes indexed names, paths, sizes and dates. It cannot read file contents. Your client may send metadata to a model provider. This wizard generates JSON without editing your client.</p></div>
+    <div className="mcp-privacy"><LockKeyhole size={16} /><p>Orbit’s read-only MCP server shares indexed names, paths, sizes and dates. It cannot read file contents. Your client may send metadata to a model provider. This wizard only generates text. It never runs commands or edits your client.</p></div>
     {error || (setup && !setup.available) ? <div className="settings-card server-error">
       <p role="alert">{error || <>MCP server unavailable at <code>{setup?.executable}</code>. Keep orbit-mcp.exe beside the desktop app in the same trusted package.</>}</p>
       <button className="action" onClick={() => { setError(''); setSetup(undefined); setAttempt(attempt + 1); }}>Check again</button>
@@ -203,14 +202,22 @@ function McpWizard({ scans }: { scans: Summary[] }) {
       </label>)}
     </div> : <div className="settings-card no-scans"><strong>No indexed scans yet</strong>
       <p>Close Settings and scan a drive or folder first. You can also test the connection with no scans shared.</p></div>}
+    {(selected.length > 0 || excluded) && <div className="mcp-exclusions">
+      <label htmlFor="excluded-folders"><strong>Exclude folders</strong> <span className="muted">(optional, one absolute path per line)</span></label>
+      <textarea id="excluded-folders" rows={2} spellCheck={false} placeholder="O:\Private" value={excluded}
+        aria-invalid={!!exclusions.error} aria-describedby={exclusions.error ? 'exclusion-error exclusion-help' : 'exclusion-help'}
+        onChange={e => { setExcluded(e.target.value); setConsent(false); }} />
+      {exclusions.error && <p id="exclusion-error" role="alert">{exclusions.error}</p>}
+      <p id="exclusion-help">This server hides each excluded folder and all paths under it. Growth comparisons are unavailable for scans with exclusions.</p>
+    </div>}
     {fast && <label className="settings-check settings-card elevated-consent">
       <input type="checkbox" aria-label="Allow Fast indexes" checked={consent} aria-describedby="fast-warning" onChange={e => setConsent(e.target.checked)} />
       <span><strong><ShieldAlert size={15} /> Allow Fast indexes</strong>
         <span id="fast-warning">This can expose protected paths. It also allows future elevated scans that replace Standard indexes at <b>any selected location</b>.</span></span>
     </label>}
-    <p>Each selection includes the entire indexed location and future updates. For narrower access, scan a specific folder. Closing this wizard clears your choices.</p>
+    <p>Each selection shares the entire scan and future updates except for excluded folders. Closing this wizard clears your choices.</p>
     <div className="settings-actions">
-      <button className="action primary" disabled={!setup?.available || (fast && !consent)} onClick={() => setPreview(true)}>
+      <button className="action primary" disabled={!ready} onClick={() => setPreview(true)}>
         Generate configuration <ChevronRight size={15} />
       </button>
       <p role="status">{selected.length ? `${selected.length} selected` : 'No scans selected'}</p>
@@ -242,7 +249,7 @@ export default function Settings({ guide, display, scans, onClose }: Props) {
       <section className="settings-content" key={section}>
         {section === 'guide' && <Guide onClose={onClose} onSetup={() => setSection('mcp')} />}
         {section === 'display' && <DisplayOptions display={display} />}
-        {section === 'mcp' && <McpWizard key={JSON.stringify(scans.map(s => [s.volume, s.journal, s.estimated]).sort())} scans={scans} />}
+        {section === 'mcp' && <McpWizard scans={scans} />}
       </section>
     </div>
   </Dialog>;

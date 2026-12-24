@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { installBridge } from './bridge.mjs';
 
 const executable = 'C:\\Orbit Tools\\orbit-mcp.exe';
-const indexDir = 'O:\\Custom index\\Orbit';
+const indexDir = "O:\\Pat's $index & data\\Orbit";
 const scanError = 'A readable USN journal is required for safe fast scans. Use a standard scan instead.';
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const settings = page => page.getByRole('dialog', { name: 'Settings' });
 const generate = dialog => button(dialog, 'Generate configuration');
 const share = dialog => dialog.getByRole('checkbox', { name: 'Share O:', exact: true });
 const consent = dialog => dialog.getByRole('checkbox', { name: 'Allow Fast indexes' });
+const exclude = dialog => dialog.getByRole('textbox', { name: /^Exclude folders/ });
 
 async function checkDisplay(page) {
   const dialog = settings(page);
@@ -55,15 +56,15 @@ async function checkDisplay(page) {
   assert.equal(await divider.getAttribute('aria-valuenow'), '56');
 }
 
-async function checkConfiguration(dialog, args, override) {
-  const config = dialog.getByRole('textbox', { name: 'MCP configuration' });
-  async function checkCopy(expected) {
-    const json = await config.inputValue();
-    assert.deepEqual(JSON.parse(json), expected);
+async function checkConfiguration(dialog, args, override, commandArgs = '') {
+  async function checkCopy(expected, command = false) {
+    const config = dialog.getByRole('textbox', { name: command ? 'PowerShell command' : 'MCP configuration' });
+    const text = await config.inputValue();
+    assert.deepEqual(command ? text : JSON.parse(text), expected);
     assert.equal(await config.isEditable(), false);
-    await button(dialog, 'Copy configuration').click();
+    await button(dialog, command ? 'Copy command' : 'Copy configuration').click();
     await dialog.getByRole('status').filter({ hasText: 'Copied to clipboard' }).waitFor();
-    assert.equal(await config.evaluate(() => window.copied), json);
+    assert.equal(await config.evaluate(() => window.copied), text);
   }
   await generate(dialog).click();
   await button(dialog, 'OpenCode').click();
@@ -75,6 +76,10 @@ async function checkConfiguration(dialog, args, override) {
   const generic = { command: executable, args };
   if (override) generic.env = env;
   await checkCopy({ mcpServers: { orbit: generic } });
+  await button(dialog, 'Claude Code').click();
+  const envOption = override ? " --env 'ORBIT_STORE_DIR=O:\\Pat''s $index & data\\Orbit'" : '';
+  await checkCopy(`claude mcp add${envOption} --transport stdio orbit -- '${executable}'${commandArgs}`, true);
+  assert.ok(await dialog.locator('.settings-content').evaluate(el => el.scrollWidth <= el.clientWidth));
 }
 
 async function openWizard(page) {
@@ -108,17 +113,41 @@ async function checkGuideAndStandard(page) {
   await dialog.getByRole('group', { name: 'Indexed scans' }).getByText('Standard').waitFor();
   await share(dialog).check();
   assert.equal(await consent(dialog).count(), 0);
-  await checkConfiguration(dialog, ['--share', 'O:']);
+  await checkConfiguration(dialog, ['--share', 'O:'], null, " --share 'O:'");
 
-  // A denied clipboard write should leave the entire JSON selected for manual copying.
+  await button(dialog, 'Back to scans').click();
+  await dialog.getByText(/Growth comparisons are unavailable/).waitFor();
+  for (const invalid of ['O:', 'O:\\', 'P:\\Private', '\\\\server\\share', 'Private', 'O:Private',
+    'O:\\Private\\..\\Public', 'O:/./Private', 'O:\\Private:stream', 'O:\\Private.', 'O:\\Private ',
+    'O:\\Folder\\CON.txt', 'O:\\NUL', 'O:\\*', 'O:\\A?B', 'O:\\A|B', 'O:\\A"B', 'O:\\A\\\\B']) {
+    await exclude(dialog).fill(`O:\\Private\n${invalid}`);
+    assert.match(await dialog.getByRole('alert').innerText(), /^Line 2:/, invalid);
+    assert.ok(await generate(dialog).isDisabled(), invalid);
+  }
+  const second = "O:\\Pat's & Sam’s; $(name) `data`";
+  const input = `O:\\Private\n${second}`;
+  await exclude(dialog).fill(input);
+  await share(dialog).uncheck();
+  assert.equal(await exclude(dialog).inputValue(), input);
+  assert.ok(await generate(dialog).isDisabled());
+  assert.match(await dialog.getByRole('alert').innerText(), /inside a selected scan/);
+  await share(dialog).check();
+  assert.equal(await dialog.getByRole('alert').count(), 0);
+  assert.ok(await dialog.locator('.settings-content').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await checkConfiguration(dialog, ['--share', 'O:', '--exclude', 'O:\\Private', '--exclude', second], null,
+    " --share 'O:' --exclude 'O:\\Private' --exclude 'O:\\Pat''s & Sam’’s; $(name) `data`'");
+
+  // A denied clipboard write should leave the entire preview selected for manual copying.
   await page.evaluate(() => {
     navigator.clipboard.writeText = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
   });
-  await button(dialog, 'Copy configuration').click();
-  await dialog.getByRole('status').filter({ hasText: 'Ctrl+C' }).waitFor();
-  const config = dialog.getByRole('textbox', { name: 'MCP configuration' });
-  assert.ok(await config.evaluate(text => document.activeElement === text &&
-    text.selectionStart === 0 && text.selectionEnd === text.value.length));
+  for (const client of ['Claude Code', 'Generic MCP']) {
+    await button(dialog, client).click();
+    await button(dialog, client === 'Claude Code' ? 'Copy command' : 'Copy configuration').click();
+    await dialog.getByRole('status').filter({ hasText: 'Ctrl+C' }).waitFor();
+    assert.ok(await dialog.getByRole('textbox').evaluate(text => document.activeElement === text &&
+      text.selectionStart === 0 && text.selectionEnd === text.value.length));
+  }
 }
 
 async function checkFast(page) {
@@ -138,9 +167,52 @@ async function checkFast(page) {
   assert.equal(await consent(dialog).isChecked(), false, 'Scope changes must clear Fast consent');
   assert.ok(await generate(dialog).isDisabled());
   await consent(dialog).check();
-  await checkConfiguration(dialog, ['--share', 'O:', '--include-elevated'], indexDir);
+  await checkConfiguration(dialog, ['--share', 'O:', '--include-elevated'], indexDir, " --share 'O:' --include-elevated");
+  await button(dialog, 'Back to scans').click();
+  await exclude(dialog).fill('O:\\Private');
+  assert.equal(await consent(dialog).isChecked(), false);
+  assert.ok(await generate(dialog).isDisabled());
+  await consent(dialog).check();
+  await checkConfiguration(dialog, ['--share', 'O:', '--exclude', 'O:\\Private', '--include-elevated'], indexDir,
+    " --share 'O:' --exclude 'O:\\Private' --include-elevated");
+  await button(dialog, 'Back to scans').click();
+  assert.equal(await exclude(dialog).inputValue(), 'O:\\Private');
+  await exclude(dialog).fill('');
+  assert.equal(await consent(dialog).isChecked(), false);
+  assert.ok(await generate(dialog).isDisabled());
   await button(dialog, 'Close').click();
   await openWizard(page);
+}
+
+async function checkFolderScope(page) {
+  // Add a second index to the synthetic catalog only, keeping O: as the current scan.
+  await page.getByRole('listbox', { name: 'Files and folders' }).waitFor();
+  const volume = "O:\\Pat's work\\Reports";
+  await page.evaluate(folder => {
+    const bridge = window.__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = async (cmd, args) => {
+      const result = await invoke(cmd, args);
+      if (cmd === 'locations') result.scans.push({ ...result.scans[0], volume: folder });
+      return result;
+    };
+  }, volume);
+  await button(page, 'Refresh locations').click();
+  await page.getByTitle(volume, { exact: true }).waitFor();
+  const dialog = await openWizard(page);
+  await dialog.getByRole('checkbox', { name: `Share ${volume}` }).check();
+  await exclude(dialog).fill(`${volume}2\\Private`);
+  assert.ok(await generate(dialog).isDisabled(), 'A sibling prefix cannot count as a descendant');
+  await share(dialog).check();
+  for (const path of [volume.toLowerCase(), "O:\\Pat's work"]) {
+    await exclude(dialog).fill(path);
+    assert.match(await dialog.getByRole('alert').innerText(), /entire selected scan/);
+    assert.ok(await generate(dialog).isDisabled());
+  }
+  await share(dialog).uncheck();
+  await exclude(dialog).fill(`${volume}\\Drafts`);
+  await checkConfiguration(dialog, ['--share', volume, '--exclude', `${volume}\\Drafts`], null,
+    " --share 'O:\\Pat''s work\\Reports' --exclude 'O:\\Pat''s work\\Reports\\Drafts'");
 }
 
 async function checkMissingExecutable(page) {
@@ -175,6 +247,7 @@ export async function checkSettings(context, origin, now, compact) {
     } finally { await page.close(); }
   }
   await scenario({ indexed: false, journal: false, scanError }, checkGuideAndStandard);
+  await scenario({ indexed: true, journal: false }, checkFolderScope);
   await scenario({ indexed: true, indexDir }, checkFast);
   await scenario({ indexed: true, mcpAvailable: false }, checkMissingExecutable);
   await scenario({ indexed: true, estimated: true }, async page => {
