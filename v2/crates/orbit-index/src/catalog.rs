@@ -50,8 +50,11 @@ pub fn summary(db: &Connection) -> Result<Summary> {
 
 pub fn get(db: &Connection, id: i64) -> Result<Item> {
     let tx = db.unchecked_transaction()?;
-    let mut paths = Paths::new(&tx)?;
-    let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM nodes WHERE id=?"))?;
+    lookup(&tx, &mut Paths::new(&tx)?, id)
+}
+
+fn lookup(db: &Connection, paths: &mut Paths<'_>, id: i64) -> Result<Item> {
+    let mut stmt = db.prepare_cached(&format!("SELECT {COLUMNS} FROM nodes WHERE id=?"))?;
     let mut rows = stmt.query([id])?;
     paths.read(
         rows.next()?
@@ -234,11 +237,45 @@ fn fold(value: &str) -> String {
 /// Divide each level's width among visible folders in proportion to their size
 /// so a single wide directory can't crowd out all the deeper rings of the map.
 pub fn tree(db: &Connection, parent: i64, depth: usize, budget: usize) -> Result<Vec<Item>> {
+    let tx = db.unchecked_transaction()?;
+    descendants(&tx, parent, depth, budget)
+}
+
+/// A map, its focus and breadcrumbs must agree even if a concurrent rescan
+/// commits another generation while the user is browsing.
+pub fn folder(
+    db: &Connection,
+    id: i64,
+    depth: usize,
+    budget: usize,
+) -> Result<(Vec<Item>, Vec<Item>)> {
+    let tx = db.unchecked_transaction()?;
+    let mut paths = Paths::new(&tx)?;
+    let mut ancestors = Vec::new();
+    let mut next = id;
+    loop {
+        let item = lookup(&tx, &mut paths, next)?;
+        ensure!(item.is_directory, "This folder is no longer available.");
+        let last = next == ROOT;
+        next = if ancestors.len() >= 31 {
+            ROOT
+        } else {
+            item.parent_id.parse()?
+        };
+        ancestors.push(item);
+        if last {
+            break;
+        }
+    }
+    ancestors.reverse();
+    Ok((ancestors, descendants(&tx, id, depth, budget)?))
+}
+
+fn descendants(tx: &Connection, parent: i64, depth: usize, budget: usize) -> Result<Vec<Item>> {
     if depth == 0 || budget == 0 {
         return Ok(Vec::new());
     }
-    let tx = db.unchecked_transaction()?;
-    let mut paths = Paths::new(&tx)?;
+    let mut paths = Paths::new(tx)?;
     let mut children = tx.prepare(&format!(
         "SELECT {COLUMNS} FROM nodes WHERE parent=? AND id<>? ORDER BY bytes DESC,id ASC LIMIT ?"
     ))?;

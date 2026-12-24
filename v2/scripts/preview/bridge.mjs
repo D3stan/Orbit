@@ -122,6 +122,16 @@ export function installBridge({ indexed, now }) {
           return true;
         });
       }
+      case 'folder_view': {
+        const ancestors = [];
+        let id = args.id;
+        while (id !== '0') {
+          const item = command('get', { volume, id });
+          ancestors.unshift(item);
+          id = item.parentId;
+        }
+        return [ancestors, command('tree', { volume, parent: args.id })];
+      }
       case 'search': return search(args.query);
       case 'growth': return growth(args.days);
       default: throw new Error(`Missing preview command: ${cmd}`);

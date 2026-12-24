@@ -150,7 +150,7 @@ export default function Inspector({ item, root, items, summary, drive, saved, on
     <footer className="inspector-actions">
       {item.isDirectory && root.id !== item.id && <button className="action" onClick={() => onOpen(item)}><ArrowRight size={16} />Open in map</button>}
       {container && container.id !== root.id && <button className="action" onClick={() => onOpen(container)}><Folder size={16} />Show parent folder</button>}
-      <button className="action" onClick={() => api.reveal(volume, item.id).catch(error => onError(message(error)))}><FolderOpen size={16} />Reveal in Explorer</button>
+      <button className="action" onClick={() => api.reveal(volume, item).catch(error => onError(message(error)))}><FolderOpen size={16} />Reveal in Explorer</button>
       <button className="action primary" onClick={onSave}>{saved ? <BookmarkCheck size={16} /> : <BookmarkPlus size={16} />}
         {saved ? 'Remove from review list' : 'Add to review list'}</button>
     </footer>

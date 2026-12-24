@@ -105,6 +105,18 @@ async fn get(access: tauri::State<'_, Access>, volume: String, id: String) -> Re
 }
 
 #[tauri::command]
+async fn folder_view(
+    access: tauri::State<'_, Access>,
+    volume: String,
+    id: String,
+) -> Reply<(Vec<Item>, Vec<Item>)> {
+    query_index(access, volume, move |db| {
+        catalog::folder(db, parse_id(&id)?, 5, 1500)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn tree(
     access: tauri::State<'_, Access>,
     volume: String,
@@ -144,10 +156,23 @@ async fn growth(access: tauri::State<'_, Access>, volume: String, days: i64) -> 
 }
 
 #[tauri::command]
-async fn reveal(access: tauri::State<'_, Access>, volume: String, id: String) -> Reply<()> {
+async fn reveal(
+    access: tauri::State<'_, Access>,
+    volume: String,
+    id: String,
+    expected_path: String,
+) -> Reply<()> {
     let root = storage::normalize(&volume).map_err(|e| e.to_string())?;
     query_index(access, volume, move |db| {
         let item = catalog::get(db, parse_id(&id)?)?;
+        ensure!(
+            item.path == expected_path,
+            "The indexed item changed. Refresh before revealing it."
+        );
+        ensure!(
+            !item.path.contains(char::REPLACEMENT_CHARACTER),
+            "Explorer cannot safely select a path with an ambiguous name."
+        );
         let path = storage::normalize(&item.path)?;
         ensure!(
             path == root || path.starts_with(&format!("{root}\\")),
@@ -180,6 +205,7 @@ fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R>
             locations::pick_folder,
             locations,
             get,
+            folder_view,
             tree,
             search,
             growth,

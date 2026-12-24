@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, type Item, type Summary } from './api';
-import { message, palette, ROOT } from './presentation';
+import { message, palette } from './presentation';
 
 export type Place = { volume: string; id: string; path?: string; selection?: Item };
 type Folder = { place: Place; root: Item; ancestors: Item[]; items: Item[]; colors: Map<string, string> };
@@ -8,23 +8,13 @@ type Selection = { place: Place; item: Item };
 
 // A rebuilt index can reuse a numeric ID for a different path. Check the
 // original path before restoring a selection or following a history entry.
-async function readFolder(place: Place, stale: () => boolean): Promise<Folder> {
+async function readFolder(place: Place): Promise<Folder> {
   const { volume, id } = place;
-  const [root, items] = await Promise.all([api.get(volume, id), api.tree(volume, id)]);
-  if (!root.isDirectory || (place.path && root.path !== place.path)) {
+  const [ancestors, items] = await api.folder(volume, id);
+  const root = ancestors.at(-1);
+  if (!root?.isDirectory || root.id !== id || (place.path && root.path !== place.path)) {
     throw new Error('The indexed folder has changed. Open the scan root to browse the latest results.');
   }
-  const ancestors = [root];
-  const seen = new Set([id]);
-  let item = root;
-  // Bound sequential IPC roundtrips for unusually deep trees. The root and
-  // most recent ancestors remain reachable even when the middle is elided.
-  while (!stale() && item.id !== ROOT && item.parentId !== '0' && !seen.has(item.parentId) && ancestors.length < 32) {
-    seen.add(item.parentId);
-    item = await api.get(volume, item.parentId);
-    ancestors.unshift(item);
-  }
-  if (!stale() && ancestors[0].id !== ROOT) ancestors.unshift(await api.get(volume, ROOT));
   const colors = new Map<string, string>();
   const branches = items.filter(child => child.parentId === id).sort((a, b) => b.bytes - a.bytes);
   branches.forEach((child, i) => colors.set(child.id, palette[i % palette.length]));
@@ -47,7 +37,7 @@ export function useFolder(place: Place | undefined, summary: Summary | undefined
     if (!summary || !place) return;
     let stale = false;
     setFailure(undefined);
-    readFolder(place, () => stale).then(async next => {
+    readFolder(place).then(async next => {
       if (stale) return;
       // A review entry can be outside the map budget. Resolve its ID against
       // the current index before exposing Reveal or any other item action.

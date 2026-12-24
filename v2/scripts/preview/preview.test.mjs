@@ -42,6 +42,9 @@ test('synthetic catalog, event lifecycle and comparison agree', async t => {
   assert.equal(tree.filter(item => !item.isDirectory).length, summary.files);
   assert.deepEqual(await search({ parent: root.id, offset: 1, limit: 2 }), children.slice(1, 3));
   const [coast] = await search({ foldersOnly: true, query: 'COAST' });
+  const [crumbs, map] = await invoke('folder_view', { volume, id: coast.id });
+  assert.deepEqual(crumbs.map(item => item.name), [volume, 'Studio Projects', 'North Coast']);
+  assert.deepEqual(map, await invoke('tree', { volume, parent: coast.id }));
   assert.equal(coast.path, 'O:\\Studio Projects\\North Coast');
   const comparison = await invoke('growth', { volume, days: 7 });
   assert.equal(comparison.currentDay - comparison.baselineDay, 7);

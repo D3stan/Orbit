@@ -74,6 +74,10 @@ fn desktop_commands_on_private_fixture() -> Result<()> {
     };
     let args = json!({"volume":volume,"fast":false,"force":false,"watch":false});
     assert!(invoke("scan", args.clone()).is_err());
+    assert_eq!(
+        invoke("folder_view", json!({"volume":volume,"id":"5"})).unwrap_err(),
+        "Choose this location first."
+    );
     assert!(!storage::location()?.exists());
     app.state::<Access>().grant(&volume);
     let summary = invoke("scan", args).unwrap();
@@ -89,6 +93,18 @@ fn desktop_commands_on_private_fixture() -> Result<()> {
     .unwrap();
     assert_eq!(rows[0]["parentId"], "5");
     assert!(rows[0]["id"].is_string());
+    let view = invoke("folder_view", json!({"volume":volume,"id":"5"})).unwrap();
+    assert_eq!(view[0], json!([root]));
+    assert_eq!(view[1], rows);
+    assert!(invoke("folder_view", json!({"volume":volume,"id":rows[0]["id"]})).is_err());
+    assert_eq!(
+        invoke(
+            "reveal",
+            json!({"volume":volume,"id":rows[0]["id"],"expectedPath":"obsolete"})
+        )
+        .unwrap_err(),
+        "The indexed item changed. Refresh before revealing it."
+    );
     assert_eq!(
         invoke("tree", json!({"volume":volume,"parent":"5"})).unwrap(),
         rows

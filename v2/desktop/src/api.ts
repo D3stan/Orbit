@@ -19,8 +19,9 @@ export const api = {
   progress: (callback:(progress:Progress)=>void) => listen<Progress>('scan-progress', e=>callback(e.payload)),
   updated: (callback:(scan:Summary)=>void) => listen<Summary>('scan-updated', e=>callback(e.payload)),
   get: (volume:string,id:string) => invoke<Item>('get',{volume,id}),
+  folder: (volume:string,id:string) => invoke<[Item[],Item[]]>('folder_view',{volume,id}),
   search: (volume:string,query:Search) => invoke<Item[]>('search',{volume,query}),
   tree: (volume:string,parent:string) => invoke<Item[]>('tree',{volume,parent}),
   growth: (volume:string,days:number) => invoke<Comparison>('growth',{volume,days}),
-  reveal: (volume:string,id:string) => invoke<void>('reveal',{volume,id}),
+  reveal: (volume:string,item:Item) => invoke<void>('reveal',{volume,id:item.id,expectedPath:item.path}),
 };
