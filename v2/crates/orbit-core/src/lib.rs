@@ -21,6 +21,34 @@ pub struct Entry {
     pub reparse: bool,
 }
 
+/// Private Fast scan data. Sequences distinguish occupants of the same MFT
+/// slot; they are never part of the public ID. Zero means unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NtfsEntry {
+    pub entry: Entry,
+    pub sequence: u16,
+    pub parent_sequence: u16,
+}
+
+/// Evidence for one subject in a complete, half-open USN interval. Neither
+/// endpoint is necessarily the incarnation seen by a concurrent MFT read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JournalSlot {
+    pub id: i64,
+    pub first: u16,
+    pub last: u16,
+    /// At least one named record was a directory.
+    pub directory: bool,
+    /// At least one change of sequence, including a later return to `first`.
+    pub reused: bool,
+    /// FILE_DELETE was seen for the final generation.
+    pub deleted: bool,
+    /// Zero, regressing/wrapped, or contradictory identity evidence.
+    pub ambiguous: bool,
+    /// At least one create, delete, rename or hard-link change.
+    pub structural: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cursor {
