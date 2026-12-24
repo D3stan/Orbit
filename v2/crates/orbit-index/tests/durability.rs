@@ -1,4 +1,9 @@
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{
+    env,
+    path::Path,
+    process::{self, Command},
+    sync::atomic::AtomicBool,
+};
 
 use anyhow::Result;
 use orbit_core::{Cursor, Entry, Item, ROOT, Search, Summary};
@@ -160,5 +165,53 @@ fn sqlite_full_rolls_back_publication() -> Result<()> {
         assert!(db.is_autocommit());
         assert_eq!(snapshot(&read)?, old);
     }
+    verify_recovery(&path, &old)
+}
+
+#[test]
+fn interrupted_wal_writer_preserves_last_commit() -> Result<()> {
+    const CHILD: &str = "ORBIT_DURABILITY_WAL_CHILD_DIR";
+    const INTERRUPTED: i32 = 73;
+    if let Some(dir) = env::var_os(CHILD) {
+        let cwd = env::current_dir()?;
+        assert_eq!(cwd, Path::new(&dir));
+        let path = cwd.join("index.sqlite");
+        let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode, "wal");
+        // Start with an empty WAL, then force dirty pages out of SQLite's
+        // cache while the replacement transaction is still in progress.
+        db.execute_batch(
+            "PRAGMA synchronous=NORMAL; PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA cache_size=2; PRAGMA cache_spill=ON;",
+        )?;
+        let wal = cwd.join("index.sqlite-wal");
+        assert_eq!(wal.metadata()?.len(), 0);
+        let read = reader(&path)?;
+        let old = snapshot(&read)?;
+        return publish(&mut db, DEPTH, NEW, || {
+            // WAL header + frame header + one complete database page.
+            assert!(wal.metadata()?.len() >= 32 + 24 + 4096, "no WAL frame");
+            assert_eq!(snapshot(&read)?, old);
+            // Bypass transaction and connection destructors, including rollback.
+            process::exit(INTERRUPTED);
+        });
+    }
+
+    // Only the child holds database handles at exit. The parent owns cleanup
+    // and reopens the abandoned WAL after Windows releases the child's locks.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("index.sqlite");
+    let old = seed(&path)?;
+    let child = Command::new(env::current_exe()?)
+        .args([
+            "--exact",
+            "interrupted_wal_writer_preserves_last_commit",
+            "--nocapture",
+        ])
+        .current_dir(dir.path())
+        .env(CHILD, dir.path())
+        .output()?;
+    assert_eq!(child.status.code(), Some(INTERRUPTED), "{child:?}");
     verify_recovery(&path, &old)
 }
